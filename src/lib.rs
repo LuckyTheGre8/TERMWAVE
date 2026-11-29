@@ -12,6 +12,11 @@ pub mod library;
 pub mod metadata;
 pub mod tui;
 
+pub use config::{
+    AppConfig, ColorSpec, ConfigError, KeybindingsConfig, PlaybackConfig, ThemeConfig, ThemePreset,
+    parse_color_spec,
+};
+
 pub use library::{
     AlbumRecord, ArtistRecord, BackgroundScanHandle, DEFAULT_HISTORY_BATCH_SIZE,
     DEFAULT_MIN_HISTORY_DURATION, DEFAULT_SEARCH_LIMIT, FavoriteTrack, HistoryPolicy,

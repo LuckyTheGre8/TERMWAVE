@@ -6,6 +6,7 @@ use std::fmt;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::audio::{DEFAULT_SEEK_STEP, PlaybackController};
+use crate::config::KeybindingsConfig;
 
 use super::layout::FocusRegion;
 
@@ -120,6 +121,8 @@ pub enum TuiAction {
     SearchInputBackspace,
     /// Exit active search input mode while keeping focus on results.
     SearchExitInput,
+    /// Cycle the active UI theme preset (`t` or Enter in Settings).
+    CycleTheme,
     /// Key had no bound action in the current context.
     Noop,
 }
@@ -234,13 +237,30 @@ pub const DOCUMENTED_SHORTCUTS: &[ShortcutDoc] = &[
     },
 ];
 
-/// Resolves a [`KeyEvent`] into a conflict-free [`TuiAction`] based on current
-/// focus region, help overlay state, and text-input capture mode.
+/// Resolves a [`KeyEvent`] into a conflict-free [`TuiAction`] using default keybindings.
 pub fn resolve_key_action(
     key: KeyEvent,
     focus: FocusRegion,
     help_open: bool,
     text_input_active: bool,
+) -> TuiAction {
+    resolve_key_action_with_config(
+        key,
+        focus,
+        help_open,
+        text_input_active,
+        &KeybindingsConfig::default(),
+    )
+}
+
+/// Resolves a [`KeyEvent`] into a conflict-free [`TuiAction`] based on current
+/// focus region, help overlay state, text-input capture mode, and custom [`KeybindingsConfig`].
+pub fn resolve_key_action_with_config(
+    key: KeyEvent,
+    focus: FocusRegion,
+    help_open: bool,
+    text_input_active: bool,
+    keybindings: &KeybindingsConfig,
 ) -> TuiAction {
     if key.kind != KeyEventKind::Press {
         return TuiAction::Noop;
@@ -284,26 +304,60 @@ pub fn resolve_key_action(
     }
 
     // Global shortcuts (unambiguous across all non-text-input focus regions).
+    if let KeyCode::Char(ch) = key.code {
+        if matches_binding(ch, &keybindings.quit) {
+            return TuiAction::Quit;
+        }
+        if matches_binding(ch, &keybindings.toggle_help) {
+            return TuiAction::ToggleHelp;
+        }
+        if matches_binding(ch, &keybindings.play_pause) {
+            return TuiAction::TogglePlayPause;
+        }
+        if matches_binding(ch, &keybindings.next_track) {
+            return TuiAction::NextTrack;
+        }
+        if matches_binding(ch, &keybindings.previous_track) {
+            return TuiAction::PreviousTrack;
+        }
+        if matches_binding(ch, &keybindings.toggle_mute) {
+            return TuiAction::ToggleMute;
+        }
+        if matches_binding(ch, &keybindings.volume_up) || ch == '=' {
+            return TuiAction::VolumeUp;
+        }
+        if matches_binding(ch, &keybindings.volume_down) {
+            return TuiAction::VolumeDown;
+        }
+        if matches_binding(ch, &keybindings.seek_backward) {
+            return TuiAction::SeekBackward;
+        }
+        if matches_binding(ch, &keybindings.seek_forward) {
+            return TuiAction::SeekForward;
+        }
+        if matches_binding(ch, &keybindings.toggle_shuffle) {
+            return TuiAction::ToggleShuffle;
+        }
+        if matches_binding(ch, &keybindings.cycle_repeat) {
+            return TuiAction::CycleRepeat;
+        }
+        if matches_binding(ch, &keybindings.open_search) {
+            return TuiAction::OpenSearch;
+        }
+        if matches_binding(ch, &keybindings.toggle_favorite) {
+            return TuiAction::ToggleFavorite;
+        }
+        if matches_binding(ch, &keybindings.open_library) && focus != FocusRegion::Sidebar {
+            return TuiAction::OpenLibrary;
+        }
+    }
+
     match key.code {
-        KeyCode::Char('q') | KeyCode::Char('Q') => return TuiAction::Quit,
-        KeyCode::Char('?') => return TuiAction::ToggleHelp,
         KeyCode::Tab => return TuiAction::CycleFocus,
-        KeyCode::Char(' ') => return TuiAction::TogglePlayPause,
-        KeyCode::Char('n') | KeyCode::Char('N') => return TuiAction::NextTrack,
-        KeyCode::Char('p') | KeyCode::Char('P') => return TuiAction::PreviousTrack,
-        KeyCode::Char('m') | KeyCode::Char('M') => return TuiAction::ToggleMute,
-        KeyCode::Char('+') | KeyCode::Char('=') => return TuiAction::VolumeUp,
-        KeyCode::Char('-') => return TuiAction::VolumeDown,
-        KeyCode::Char('[') => return TuiAction::SeekBackward,
-        KeyCode::Char(']') => return TuiAction::SeekForward,
         KeyCode::Char(d @ '0'..='9') => {
             let pct = (d as u8 - b'0') * 10;
             return TuiAction::SeekPercent(pct);
         }
-        KeyCode::Char('s') | KeyCode::Char('S') => return TuiAction::ToggleShuffle,
-        KeyCode::Char('r') | KeyCode::Char('R') => return TuiAction::CycleRepeat,
-        KeyCode::Char('/') => return TuiAction::OpenSearch,
-        KeyCode::Char('f') | KeyCode::Char('F') => return TuiAction::ToggleFavorite,
         KeyCode::Char('a') | KeyCode::Char('A') => return TuiAction::QueueAddSelected,
         KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
             return TuiAction::QueueRemoveSelected;
@@ -311,9 +365,7 @@ pub fn resolve_key_action(
         KeyCode::Char('J') => return TuiAction::QueueMoveDown,
         KeyCode::Char('K') => return TuiAction::QueueMoveUp,
         KeyCode::Char('c') | KeyCode::Char('C') => return TuiAction::QueueClear,
-        KeyCode::Char('l') | KeyCode::Char('L') if focus != FocusRegion::Sidebar => {
-            return TuiAction::OpenLibrary;
-        }
+        KeyCode::Char('t') | KeyCode::Char('T') => return TuiAction::CycleTheme,
         _ => {}
     }
 
@@ -354,6 +406,17 @@ pub fn resolve_key_action(
             _ => TuiAction::Noop,
         },
     }
+}
+
+fn matches_binding(ch: char, binding: &str) -> bool {
+    let mut chars = binding.chars();
+    let Some(bound) = chars.next() else {
+        return false;
+    };
+    if chars.next().is_some() {
+        return false;
+    }
+    ch.eq_ignore_ascii_case(&bound)
 }
 
 /// Applies playback-related [`TuiAction`]s to `controller` safely without

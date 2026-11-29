@@ -10,6 +10,7 @@ pub mod layout;
 pub mod now_playing;
 pub mod search;
 pub mod terminal;
+pub mod theme;
 
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
@@ -23,17 +24,19 @@ use ratatui::backend::Backend;
 use thiserror::Error;
 
 use crate::audio::{AudioError, PlaybackController, PlaybackSnapshot, QueueSnapshot};
+use crate::config::{AppConfig, ThemeConfig};
 use crate::library::{LibraryDatabase, LibraryError};
 
 pub use browser::{LibraryBrowser, ListCursor};
 pub use keymap::{
     DOCUMENTED_SHORTCUTS, RepeatMode, ShortcutDoc, TuiAction, dispatch_playback_action,
-    resolve_key_action,
+    resolve_key_action, resolve_key_action_with_config,
 };
 pub use layout::{DashboardLayout, FocusRegion, NavSection, render_dashboard};
 pub use now_playing::{NowPlayingInfo, compute_progress_ratio, seek_target_from_column};
 pub use search::{SearchResultItem, SearchViewState};
 pub use terminal::{TuiTerminal, install_panic_restore_hook, restore_terminal_state};
+pub use theme::TuiTheme;
 
 /// Default event polling interval for the TUI rendering loop.
 pub const DEFAULT_TICK_RATE: Duration = Duration::from_millis(250);
@@ -122,6 +125,10 @@ pub struct TuiState {
     pub repeat_mode: RepeatMode,
     /// Whether a text input widget (e.g. search box) currently captures character keys.
     pub text_input_active: bool,
+    /// Loaded application configuration (themes, keybindings, playback defaults).
+    pub config: AppConfig,
+    /// Resolved Ratatui color palette derived from `config.theme`.
+    pub theme: TuiTheme,
     /// Selection cursor for the Queue section.
     queue_cursor: ListCursor,
 }
@@ -135,6 +142,8 @@ impl Default for TuiState {
 impl TuiState {
     /// Creates a new [`TuiState`] with `needs_redraw` enabled.
     pub fn new() -> Self {
+        let config = AppConfig::default();
+        let theme = TuiTheme::from_config(&config.theme);
         Self {
             should_quit: false,
             needs_redraw: true,
@@ -150,8 +159,32 @@ impl TuiState {
             shuffle_enabled: false,
             repeat_mode: RepeatMode::default(),
             text_input_active: false,
+            config,
+            theme,
             queue_cursor: ListCursor::default(),
         }
+    }
+
+    /// Creates a [`TuiState`] initialized from an [`AppConfig`].
+    pub fn from_config(config: AppConfig) -> Self {
+        let mut state = Self::new();
+        state.apply_config(config);
+        state
+    }
+
+    /// Applies a new [`AppConfig`] and updates the resolved [`TuiTheme`].
+    pub fn apply_config(&mut self, config: AppConfig) {
+        self.theme = TuiTheme::from_config(&config.theme);
+        self.config = config;
+        self.needs_redraw = true;
+    }
+
+    /// Cycles to the next built-in theme preset and updates [`TuiTheme`].
+    pub fn cycle_theme_preset(&mut self) {
+        let next_preset = self.config.theme.preset.next();
+        self.config.theme = ThemeConfig::from_preset(next_preset);
+        self.theme = TuiTheme::from_config(&self.config.theme);
+        self.needs_redraw = true;
     }
 
     /// Creates a [`TuiState`] preloaded with tracks, albums, artists, favorites,
@@ -314,8 +347,13 @@ impl TuiState {
     pub fn handle_event(&mut self, event: TuiInputEvent) -> TuiAction {
         match event {
             TuiInputEvent::Key(key) => {
-                let action =
-                    resolve_key_action(key, self.focus, self.show_help, self.text_input_active);
+                let action = resolve_key_action_with_config(
+                    key,
+                    self.focus,
+                    self.show_help,
+                    self.text_input_active,
+                    &self.config.keybindings,
+                );
                 self.apply_action(action);
                 action
             }
@@ -420,8 +458,17 @@ impl TuiState {
                 self.text_input_active = false;
                 self.needs_redraw = true;
             }
-            TuiAction::SelectOrPlay
-            | TuiAction::TogglePlayPause
+            TuiAction::CycleTheme => {
+                self.cycle_theme_preset();
+            }
+            TuiAction::SelectOrPlay => {
+                if self.active_section == NavSection::Settings
+                    && self.focus == FocusRegion::MainContent
+                {
+                    self.cycle_theme_preset();
+                }
+            }
+            TuiAction::TogglePlayPause
             | TuiAction::NextTrack
             | TuiAction::PreviousTrack
             | TuiAction::SeekBackward
@@ -1110,5 +1157,42 @@ mod tests {
             state.selected_library_track_path(),
             Some(PathBuf::from("/music/billie_jean.flac"))
         );
+    }
+
+    #[test]
+    fn renders_settings_cycles_theme_presets_and_uses_custom_keybindings() {
+        use crate::config::ThemePreset;
+
+        let mut cfg = AppConfig::default();
+        cfg.keybindings.quit = "x".into();
+        let mut state = TuiState::from_config(cfg);
+        state.terminal_size = (100, 30);
+        state.active_section = NavSection::Settings;
+        state.focus = FocusRegion::MainContent;
+
+        let rendered = render_to_string(100, 30, &state);
+        assert!(rendered.contains("Themes & Preferences"));
+        assert!(rendered.contains("Midnight"));
+
+        // Pressing 't' cycles theme preset to Ocean
+        state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Char('t'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(state.config.theme.preset, ThemePreset::Ocean);
+        let ocean_render = render_to_string(100, 30, &state);
+        assert!(ocean_render.contains("Ocean"));
+
+        // Custom quit key 'x' triggers Quit while old 'q' does not
+        state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Char('q'),
+            KeyModifiers::NONE,
+        )));
+        assert!(!state.should_quit);
+        state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+        )));
+        assert!(state.should_quit);
     }
 }

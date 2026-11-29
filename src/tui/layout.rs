@@ -227,7 +227,7 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
 
 fn render_sidebar(frame: &mut Frame, area: Rect, state: &TuiState) {
     let is_focused = state.focus == FocusRegion::Sidebar;
-    let border_style = region_border_style(is_focused);
+    let border_style = region_border_style(is_focused, &state.theme);
 
     let items: Vec<ListItem> = NavSection::ALL
         .iter()
@@ -236,10 +236,10 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &TuiState) {
             let prefix = if active { "> " } else { "  " };
             let style = if active {
                 Style::default()
-                    .fg(Color::Cyan)
+                    .fg(state.theme.accent)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(Color::White)
+                Style::default().fg(state.theme.text)
             };
             ListItem::new(Line::from(Span::styled(
                 format!("{prefix}{}", section.label()),
@@ -259,7 +259,7 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &TuiState) {
 
 fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
     let is_focused = state.focus == FocusRegion::MainContent;
-    let border_style = region_border_style(is_focused);
+    let border_style = region_border_style(is_focused, &state.theme);
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -656,6 +656,81 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
                 is_focused,
             );
         }
+        NavSection::Settings => {
+            let lines = vec![
+                Line::from(Span::styled(
+                    "Themes & Preferences",
+                    Style::default()
+                        .fg(state.theme.text)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::styled("Theme Preset:   ", Style::default().fg(state.theme.muted)),
+                    Span::styled(
+                        state.config.theme.preset.to_string(),
+                        Style::default()
+                            .fg(state.theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled("Colors:         ", Style::default().fg(state.theme.muted)),
+                    Span::styled(
+                        format!(
+                            "accent={}  playing={}  paused={}  error={}",
+                            state.config.theme.accent,
+                            state.config.theme.playing,
+                            state.config.theme.paused,
+                            state.config.theme.error
+                        ),
+                        Style::default().fg(state.theme.text),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled("Playback:       ", Style::default().fg(state.theme.muted)),
+                    Span::styled(
+                        format!(
+                            "Default Vol {}%  |  Seek Step {}s",
+                            state.config.playback.default_volume_percent,
+                            state.config.playback.seek_step_secs
+                        ),
+                        Style::default().fg(state.theme.text),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled("Shortcuts:      ", Style::default().fg(state.theme.muted)),
+                    Span::styled(
+                        format!(
+                            "Quit '{}'  |  Search '{}'  |  Library '{}'  |  Help '{}'",
+                            state.config.keybindings.quit,
+                            state.config.keybindings.open_search,
+                            state.config.keybindings.open_library,
+                            state.config.keybindings.toggle_help
+                        ),
+                        Style::default().fg(state.theme.text),
+                    ),
+                ]),
+                Line::from(vec![
+                    Span::styled("Config File:    ", Style::default().fg(state.theme.muted)),
+                    Span::styled(
+                        crate::config::AppConfig::default_config_path()
+                            .display()
+                            .to_string(),
+                        Style::default().fg(state.theme.muted),
+                    ),
+                ]),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "Press 't' or Enter to cycle theme preset",
+                    Style::default().fg(state.theme.accent),
+                )),
+            ];
+            let panel = Paragraph::new(lines)
+                .alignment(Alignment::Left)
+                .block(block);
+            frame.render_widget(panel, area);
+        }
         other => {
             let lines = vec![
                 Line::from(Span::styled(
@@ -770,7 +845,7 @@ fn format_duration_ms(duration_ms: Option<u64>) -> String {
 
 fn render_playback_bar(frame: &mut Frame, area: Rect, state: &TuiState) {
     let is_focused = state.focus == FocusRegion::PlaybackBar;
-    let border_style = region_border_style(is_focused);
+    let border_style = region_border_style(is_focused, &state.theme);
     let np = state.now_playing();
 
     let block = Block::default()
@@ -883,11 +958,11 @@ fn render_playback_bar(frame: &mut Frame, area: Rect, state: &TuiState) {
     }
 }
 
-fn region_border_style(focused: bool) -> Style {
+fn region_border_style(focused: bool, theme: &super::theme::TuiTheme) -> Style {
     if focused {
-        Style::default().fg(Color::Cyan)
+        Style::default().fg(theme.border_focused)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(theme.border_unfocused)
     }
 }
 
