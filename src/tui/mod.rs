@@ -8,6 +8,7 @@ pub mod browser;
 pub mod keymap;
 pub mod layout;
 pub mod now_playing;
+pub mod search;
 pub mod terminal;
 
 use std::io::{self, IsTerminal};
@@ -31,6 +32,7 @@ pub use keymap::{
 };
 pub use layout::{DashboardLayout, FocusRegion, NavSection, render_dashboard};
 pub use now_playing::{NowPlayingInfo, compute_progress_ratio, seek_target_from_column};
+pub use search::{SearchResultItem, SearchViewState};
 pub use terminal::{TuiTerminal, install_panic_restore_hook, restore_terminal_state};
 
 /// Default event polling interval for the TUI rendering loop.
@@ -106,6 +108,8 @@ pub struct TuiState {
     pub focus: FocusRegion,
     /// Interactive music library browser state.
     pub library: LibraryBrowser,
+    /// Interactive search query and result state.
+    pub search: SearchViewState,
     /// Latest centralized playback snapshot synchronized from `PlaybackController`.
     pub playback: PlaybackSnapshot,
     /// Latest playback queue contents synchronized from `PlaybackController`.
@@ -139,6 +143,7 @@ impl TuiState {
             active_section: NavSection::default(),
             focus: FocusRegion::default(),
             library: LibraryBrowser::default(),
+            search: SearchViewState::default(),
             playback: PlaybackController::new().snapshot(),
             queue: QueueSnapshot::default(),
             show_help: false,
@@ -160,6 +165,16 @@ impl TuiState {
     /// Reloads library browser data from `db` and marks the UI for redraw.
     pub fn refresh_library(&mut self, db: &LibraryDatabase) -> Result<(), LibraryError> {
         self.library.load_from_database(db)?;
+        if !self.search.query.trim().is_empty() {
+            self.search.execute_database_search(db)?;
+        }
+        self.needs_redraw = true;
+        Ok(())
+    }
+
+    /// Executes an indexed search against `db` for the current query.
+    pub fn execute_search(&mut self, db: &LibraryDatabase) -> Result<(), LibraryError> {
+        self.search.execute_database_search(db)?;
         self.needs_redraw = true;
         Ok(())
     }
@@ -213,6 +228,12 @@ impl TuiState {
     ///
     /// Only sections backed by individual tracks can enqueue a single item.
     pub fn selected_library_track_path(&self) -> Option<PathBuf> {
+        if self.active_section == NavSection::Search {
+            return self
+                .search
+                .selected_track()
+                .map(|t| PathBuf::from(&t.source_path));
+        }
         self.library.selected_track_path(self.active_section)
     }
 
@@ -375,11 +396,28 @@ impl TuiState {
             TuiAction::OpenSearch => {
                 self.active_section = NavSection::Search;
                 self.focus = FocusRegion::MainContent;
+                self.text_input_active = true;
                 self.needs_redraw = true;
             }
             TuiAction::OpenLibrary => {
                 self.active_section = NavSection::Library;
                 self.focus = FocusRegion::MainContent;
+                self.text_input_active = false;
+                self.needs_redraw = true;
+            }
+            TuiAction::SearchInputChar(ch) => {
+                self.search.push_char(ch);
+                self.search.execute_in_memory_search(&self.library);
+                self.needs_redraw = true;
+            }
+            TuiAction::SearchInputBackspace => {
+                if self.search.pop_char() {
+                    self.search.execute_in_memory_search(&self.library);
+                    self.needs_redraw = true;
+                }
+            }
+            TuiAction::SearchExitInput => {
+                self.text_input_active = false;
                 self.needs_redraw = true;
             }
             TuiAction::SelectOrPlay
@@ -402,9 +440,19 @@ impl TuiState {
         }
     }
 
-    /// Routes list navigation to the queue cursor when the Queue section is
-    /// active, and to the library browser otherwise.
+    /// Routes list navigation to the active list view (`Queue`, `Search`, or `LibraryBrowser`).
     fn navigate_list(&mut self, direction: NavDirection) {
+        if self.active_section == NavSection::Search {
+            match direction {
+                NavDirection::Up => self.search.select_previous(),
+                NavDirection::Down => self.search.select_next(),
+                NavDirection::PageUp => self.search.page_up(QUEUE_PAGE_STEP),
+                NavDirection::PageDown => self.search.page_down(QUEUE_PAGE_STEP),
+                NavDirection::First => self.search.select_first(),
+                NavDirection::Last => self.search.select_last(),
+            }
+            return;
+        }
         if self.active_section == NavSection::Queue {
             let len = self.queue.len();
             match direction {
@@ -774,13 +822,20 @@ mod tests {
         assert!(state.shuffle_enabled);
         assert_eq!(state.repeat_mode, RepeatMode::All);
 
-        // Quick jump to Search ('/') and Library ('l')
+        // Quick jump to Search ('/'), exit input mode ('Esc'), and jump to Library ('l')
         state.handle_event(TuiInputEvent::Key(KeyEvent::new(
             KeyCode::Char('/'),
             KeyModifiers::NONE,
         )));
         assert_eq!(state.active_section, NavSection::Search);
         assert_eq!(state.focus, FocusRegion::MainContent);
+        assert!(state.text_input_active);
+
+        state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+        assert!(!state.text_input_active);
 
         state.handle_event(TuiInputEvent::Key(KeyEvent::new(
             KeyCode::Char('l'),
@@ -983,5 +1038,77 @@ mod tests {
         let rendered = render_to_string(100, 30, &state);
         assert!(rendered.contains("00:11"));
         assert!(rendered.contains("01:40"));
+    }
+
+    #[test]
+    fn interactive_search_filters_renders_and_supports_keyboard_selection() {
+        use crate::library::{LibraryDatabase, NewTrackRecord};
+
+        let db = LibraryDatabase::open_in_memory().unwrap();
+        let mj = db.upsert_artist("Michael Jackson").unwrap();
+        let thriller = db
+            .upsert_album("Thriller", Some(mj.id), Some(1982), None)
+            .unwrap();
+        db.upsert_track(&NewTrackRecord {
+            source_path: "/music/billie_jean.flac".to_string(),
+            title: Some("Billie Jean".to_string()),
+            artist: Some("Michael Jackson".to_string()),
+            album: Some("Thriller".to_string()),
+            album_artist: None,
+            artist_id: Some(mj.id),
+            album_id: Some(thriller.id),
+            genre: Some("Pop".to_string()),
+            duration_ms: Some(294_000),
+            codec: "FLAC".to_string(),
+            sample_rate: Some(44_100),
+            bit_depth: Some(16),
+            channels: Some(2),
+            file_size: 35_000_000,
+            track_number: Some(6),
+            disc_number: Some(1),
+            last_modified: Some(100),
+        })
+        .unwrap();
+
+        let mut state = TuiState::from_database(&db).unwrap();
+        state.terminal_size = (100, 30);
+
+        // Press '/' to open Search in typing mode
+        state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Char('/'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(state.active_section, NavSection::Search);
+        assert_eq!(state.focus, FocusRegion::MainContent);
+        assert!(state.text_input_active);
+
+        // Type "billie"
+        for ch in "billie".chars() {
+            state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        assert_eq!(state.search.query, "billie");
+        assert_eq!(state.search.len(), 1);
+
+        let rendered = render_to_string(100, 30, &state);
+        assert!(rendered.contains("billie"));
+        assert!(rendered.contains("Billie Jean"));
+        assert!(rendered.contains("[Track]"));
+
+        // Esc exits typing mode while keeping focus on results
+        state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+        assert!(!state.text_input_active);
+        assert_eq!(state.focus, FocusRegion::MainContent);
+
+        // Selected track path resolves for enqueueing
+        assert_eq!(
+            state.selected_library_track_path(),
+            Some(PathBuf::from("/music/billie_jean.flac"))
+        );
     }
 }

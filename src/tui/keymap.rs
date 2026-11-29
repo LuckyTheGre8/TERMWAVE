@@ -114,6 +114,12 @@ pub enum TuiAction {
     QueueMoveDown,
     /// Remove every entry from the playback queue (`c`).
     QueueClear,
+    /// Append a typed character into the active search input.
+    SearchInputChar(char),
+    /// Delete the last character from the active search input.
+    SearchInputBackspace,
+    /// Exit active search input mode while keeping focus on results.
+    SearchExitInput,
     /// Key had no bound action in the current context.
     Noop,
 }
@@ -255,12 +261,24 @@ pub fn resolve_key_action(
         };
     }
 
-    // When a text input (such as Search) is active, avoid firing global letter shortcuts.
+    // When a text input (such as Search) is active, capture typed characters
+    // and avoid firing global letter shortcuts.
     if text_input_active {
         return match key.code {
-            KeyCode::Esc => TuiAction::FocusSidebar,
+            KeyCode::Esc => TuiAction::SearchExitInput,
             KeyCode::Tab => TuiAction::CycleFocus,
-            KeyCode::Enter => TuiAction::SelectOrPlay,
+            KeyCode::Enter => TuiAction::SearchExitInput,
+            KeyCode::Backspace => TuiAction::SearchInputBackspace,
+            KeyCode::Up => TuiAction::ListUp,
+            KeyCode::Down => TuiAction::ListDown,
+            KeyCode::PageUp => TuiAction::ListPageUp,
+            KeyCode::PageDown => TuiAction::ListPageDown,
+            KeyCode::Char(ch)
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                TuiAction::SearchInputChar(ch)
+            }
             _ => TuiAction::Noop,
         };
     }
@@ -441,7 +459,7 @@ mod tests {
             TuiAction::CloseHelp
         );
 
-        // When text input is active, letter shortcuts are suppressed
+        // When text input is active, letter/space shortcuts are captured as input
         assert_eq!(
             resolve_key_action(
                 press(KeyCode::Char('q')),
@@ -449,7 +467,7 @@ mod tests {
                 false,
                 true
             ),
-            TuiAction::Noop
+            TuiAction::SearchInputChar('q')
         );
         assert_eq!(
             resolve_key_action(
@@ -458,7 +476,7 @@ mod tests {
                 false,
                 true
             ),
-            TuiAction::Noop
+            TuiAction::SearchInputChar(' ')
         );
         // Ctrl+C still quits even during text input
         assert_eq!(
@@ -554,7 +572,7 @@ mod tests {
                 false,
                 true
             ),
-            TuiAction::Noop
+            TuiAction::SearchInputChar('a')
         );
 
         // Every new queue shortcut is documented in the help overlay.

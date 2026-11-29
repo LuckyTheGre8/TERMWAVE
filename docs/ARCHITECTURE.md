@@ -31,7 +31,7 @@ src/
 - Handles command-line entry, `--help` / `--version`, and delegates work to lower-level subsystems (`audio`, `tui`).
 - Must not own decoding, audio device management, or database logic.
 
-### `tui` (`src/tui/mod.rs`, `src/tui/terminal.rs`, `src/tui/layout.rs`, `src/tui/browser.rs`, `src/tui/now_playing.rs`, `src/tui/keymap.rs`)
+### `tui` (`src/tui/mod.rs`, `src/tui/terminal.rs`, `src/tui/layout.rs`, `src/tui/browser.rs`, `src/tui/now_playing.rs`, `src/tui/keymap.rs`, `src/tui/search.rs`)
 - Integrates `ratatui` and `crossterm` for the interactive terminal user interface (`termwave tui`).
 - Terminal lifecycle (`terminal.rs`): `TuiTerminal::enter()` enables raw mode, enters the alternate screen, hides the cursor, and installs a chained panic-restoration hook (`install_panic_restore_hook`). `TuiTerminal::restore()` and `Drop` guarantee idempotent restoration on exit, error, or panic.
 - Responsive dashboard (`layout.rs`): `DashboardLayout::compute` adapts header, navigation sidebar (`NavSection` across Home, Library, Artists, Albums, Playlists, Queue, Favorites, Recently Played, Search, Settings), main content panel, bottom playback bar, and the `?` Help overlay across wide, medium, and compact terminal sizes.
@@ -39,6 +39,7 @@ src/
 - Now-playing & progress (`now_playing.rs`): `NowPlayingInfo` formats current track, artist, album, playback state badge, elapsed/total timestamps, progress ratio (`compute_progress_ratio`), seek target calculation (`seek_target_from_column`), volume, and source-vs-output audio properties from `PlaybackSnapshot`, rendered via a `LineGauge` without sub-second redundant redraws.
 - Keyboard controls (`keymap.rs`): `resolve_key_action` resolves global shortcuts (`Space`, `n`, `p`, `+`/`-`/`m`, `[`/`]`, `0`–`9` seek %, `s`, `r`, `/`, `l`, `f`, `?`, `q`) and contextual focus-scoped controls (`Sidebar`, `MainContent` including queue `a`/`d`/`K`/`J`/`c`, `PlaybackBar`) without conflicts, suppressing letter shortcuts when the Help overlay or text-input mode is active.
 - Interactive playback queue (`mod.rs`, `layout.rs`, `audio/playback.rs`, `audio/queue.rs`): `QueueSnapshot` synchronizes active and upcoming tracks from `PlaybackController`, supporting enqueuing from track-backed library views, removing items, reordering (`K`/`J`), clearing, and jumping to queued tracks (`Enter`).
+- Interactive search (`search.rs`, `layout.rs`): `SearchViewState` and `SearchResultItem` connect interactive `/` text-input mode with database and in-memory filtering across tracks, artists, and albums, supporting keyboard result navigation and enqueuing.
 - Rendering loop (`mod.rs`): Event-driven `run_tui_loop` polls Crossterm events at `DEFAULT_TICK_RATE`, synchronizes `PlaybackSnapshot` and `QueueSnapshot` changes without redundant redraws, handles terminal resize events, and exits cleanly on `'q'`, `Esc`, `Ctrl+C`, or external shutdown signals.
 
 ### `audio` (`src/audio/`)

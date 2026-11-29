@@ -11,7 +11,7 @@ Termwave is a lightweight, cross-platform, lossless-first terminal Hi-Fi music p
 
 ## Status
 
-Currently at **Phase 30 (Playback queue)** in **Stage 4 (Terminal User Interface)** of the development roadmap in [AGENTS.md](AGENTS.md). `termwave play` plays local FLAC files with extracted Vorbis comments and artwork metadata, backed by a persistent SQLite library (`rusqlite`) with directory scanning (`walkdir`), indexing, FTS5/indexed search, favorites, and batched playback history, while `termwave tui` provides a responsive dashboard layout, interactive library browser, live now-playing display, conflict-free keyboard shortcuts (`?` help overlay), redraw-throttled playback progress bar, and interactive playback queue management (display upcoming tracks, add, remove, reorder, clear, and jump navigation). Interactive search UI follows in Phase 31.
+Currently at **Phase 31 (Search interface)** in **Stage 4 (Terminal User Interface)** of the development roadmap in [AGENTS.md](AGENTS.md). `termwave play` plays local FLAC files with extracted Vorbis comments and artwork metadata, backed by a persistent SQLite library (`rusqlite`) with directory scanning (`walkdir`), indexing, FTS5/indexed search, favorites, and batched playback history, while `termwave tui` provides a responsive dashboard layout, interactive library browser, live now-playing display, conflict-free keyboard shortcuts (`?` help overlay), redraw-throttled playback progress bar, interactive playback queue management, and interactive library search (`/`). Themes and settings follow in Phase 32.
 
 ## Usage
 
@@ -28,7 +28,7 @@ termwave tui
 - `src/main.rs` — Thin binary entry point
 - `src/lib.rs` — Core library exports
 - `src/cli.rs` — Command-line interface boundary
-- `src/tui/` — Terminal user interface (`mod.rs` loop, `terminal.rs` lifecycle, `layout.rs` dashboard, `browser.rs` library browser, `now_playing.rs` playback view model, `keymap.rs` shortcuts)
+- `src/tui/` — Terminal user interface (`mod.rs` loop, `terminal.rs` lifecycle, `layout.rs` dashboard, `browser.rs` library browser, `now_playing.rs` playback view model, `keymap.rs` shortcuts, `search.rs` search view)
 - `src/audio/` — Audio engine boundary (`PlaybackState`, `validation`, `decoder`, `output`, `queue`, `volume`, and `playback`)
 - `src/metadata/` — Metadata (`mod.rs`) and embedded artwork (`artwork.rs`) boundary
 - `src/library/` — Music library directory scanning (`scanner.rs`), SQLite database/migrations (`db.rs`), indexing (`indexer.rs`), search (`search.rs`), favorites (`favorites.rs`), and playback history (`history.rs`) boundary

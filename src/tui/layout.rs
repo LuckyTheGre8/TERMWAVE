@@ -564,6 +564,98 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
                 .block(block);
             frame.render_widget(panel, area);
         }
+        NavSection::Search => {
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            if inner.height == 0 || inner.width == 0 {
+                return;
+            }
+
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(3), Constraint::Min(1)])
+                .split(inner);
+
+            let cursor_glyph = if state.text_input_active { "_" } else { "" };
+            let input_title = if state.text_input_active {
+                "Query (typing — Enter/Esc to browse results)"
+            } else {
+                "Query ('/' to edit)"
+            };
+            let input_border = if state.text_input_active {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default().fg(Color::DarkGray)
+            };
+            let input = Paragraph::new(format!("> {}{cursor_glyph}", state.search.query)).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(input_border)
+                    .title(input_title),
+            );
+            frame.render_widget(input, chunks[0]);
+
+            let results_block = Block::default().borders(Borders::NONE);
+            if state.search.query.trim().is_empty() {
+                render_empty_section(
+                    frame,
+                    chunks[1],
+                    results_block,
+                    "Type to search tracks, artists, and albums.",
+                    "Press '/' to focus search input, Up/Down to navigate, 'a' to enqueue.",
+                );
+                return;
+            }
+            if state.search.is_empty() {
+                render_empty_section(
+                    frame,
+                    chunks[1],
+                    results_block,
+                    &format!("No matching results for '{}'.", state.search.query),
+                    "Try a shorter or partial query.",
+                );
+                return;
+            }
+
+            let items: Vec<ListItem> = state
+                .search
+                .items
+                .iter()
+                .map(|item| {
+                    let badge = format!("[{}] ", item.category_label());
+                    let badge_color = match item.category_label() {
+                        "Track" => Color::Cyan,
+                        "Artist" => Color::Green,
+                        _ => Color::Yellow,
+                    };
+                    let detail = match item {
+                        super::search::SearchResultItem::Track(t) => {
+                            let artist = t.artist.as_deref().unwrap_or("Unknown Artist");
+                            let album = t.album.as_deref().unwrap_or("Unknown Album");
+                            format!("  —  {artist}  [{album}]")
+                        }
+                        super::search::SearchResultItem::Artist(_) => String::new(),
+                        super::search::SearchResultItem::Album(a) => a
+                            .release_year
+                            .map_or_else(String::new, |y| format!("  ({y})")),
+                    };
+                    ListItem::new(Line::from(vec![
+                        Span::styled(badge, Style::default().fg(badge_color)),
+                        Span::styled(item.display_title(), Style::default().fg(Color::White)),
+                        Span::styled(detail, Style::default().fg(Color::Gray)),
+                    ]))
+                })
+                .collect();
+
+            render_selectable_list(
+                frame,
+                chunks[1],
+                results_block,
+                items,
+                state.search.selected_index(),
+                is_focused,
+            );
+        }
         other => {
             let lines = vec![
                 Line::from(Span::styled(
@@ -592,19 +684,16 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
 }
 
 fn main_panel_title(state: &TuiState) -> String {
-    let count = if state.active_section == NavSection::Queue {
-        state.queue.len()
-    } else {
-        state.library.section_len(state.active_section)
+    let count = match state.active_section {
+        NavSection::Queue => state.queue.len(),
+        NavSection::Search => state.search.len(),
+        other => state.library.section_len(other),
     };
     if count > 0 {
-        let pos = if state.active_section == NavSection::Queue {
-            state.selected_queue_index().map_or(0, |i| i + 1)
-        } else {
-            state
-                .library
-                .selected_index(state.active_section)
-                .map_or(0, |i| i + 1)
+        let pos = match state.active_section {
+            NavSection::Queue => state.selected_queue_index().map_or(0, |i| i + 1),
+            NavSection::Search => state.search.selected_index().map_or(0, |i| i + 1),
+            other => state.library.selected_index(other).map_or(0, |i| i + 1),
         };
         format!("{} ({pos}/{count})", state.active_section.label())
     } else {
