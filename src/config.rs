@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::audio::ReplayGainConfig;
+
 /// Errors produced when loading, validating, or persisting configuration.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -365,13 +367,15 @@ impl KeybindingsConfig {
 }
 
 /// Playback preference defaults.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlaybackConfig {
     /// Initial playback volume percentage (`0..=100`).
     pub default_volume_percent: u8,
     /// Seek step size in seconds (`1..=300`).
     pub seek_step_secs: u64,
+    /// ReplayGain normalization preferences (`Off` by default).
+    pub replay_gain: ReplayGainConfig,
 }
 
 impl Default for PlaybackConfig {
@@ -379,6 +383,7 @@ impl Default for PlaybackConfig {
         Self {
             default_volume_percent: 100,
             seek_step_secs: 5,
+            replay_gain: ReplayGainConfig::default(),
         }
     }
 }
@@ -398,12 +403,15 @@ impl PlaybackConfig {
                 self.seek_step_secs
             )));
         }
+        self.replay_gain
+            .validated()
+            .map_err(|err| ConfigError::Invalid(err.to_string()))?;
         Ok(())
     }
 }
 
 /// Top-level Termwave application configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     /// Terminal UI theme and color settings.
@@ -500,6 +508,7 @@ mod tests {
             playback: PlaybackConfig {
                 default_volume_percent: 80,
                 seek_step_secs: 10,
+                ..PlaybackConfig::default()
             },
         };
 

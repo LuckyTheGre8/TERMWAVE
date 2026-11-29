@@ -12,6 +12,7 @@ pub mod library;
 pub mod metadata;
 pub mod tui;
 
+pub use audio::{ReplayGainConfig, ReplayGainMode, ReplayGainResult};
 pub use config::{
     AppConfig, ColorSpec, ConfigError, KeybindingsConfig, PlaybackConfig, ThemeConfig, ThemePreset,
     parse_color_spec,
@@ -27,8 +28,9 @@ pub use library::{
 };
 pub use metadata::{
     ArtworkDimensions, ArtworkExtractOptions, ArtworkFormat, ArtworkRole, ArtworkSummary,
-    EmbeddedArtwork, MetadataError, TerminalArtwork, TerminalArtworkLayout, TrackMetadata,
-    extract_artwork, extract_artwork_or_none, extract_metadata, extract_metadata_or_default,
+    EmbeddedArtwork, MetadataError, ReplayGainMetadata, TerminalArtwork, TerminalArtworkLayout,
+    TrackMetadata, extract_artwork, extract_artwork_or_none, extract_metadata,
+    extract_metadata_or_default,
 };
 pub use tui::{
     AudioStatistics, DEFAULT_TICK_RATE, DOCUMENTED_SHORTCUTS, DashboardLayout, FocusRegion,

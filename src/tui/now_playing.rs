@@ -95,6 +95,8 @@ pub struct NowPlayingInfo {
     pub position_label: String,
     /// Formatted volume percentage and mute indicator.
     pub volume_label: String,
+    /// Formatted ReplayGain mode and applied gain (e.g. `"RG: Off"`, `"RG: Track (-4.0 dB)"`).
+    pub replay_gain_label: String,
     /// Optional queue position badge (e.g. `"[2/10]"`).
     pub queue_label: Option<String>,
     /// Last playback error message, if any.
@@ -127,6 +129,19 @@ impl NowPlayingInfo {
             format!("Vol {}% (muted)", snapshot.volume_percent)
         } else {
             format!("Vol {}%", snapshot.volume_percent)
+        };
+        let replay_gain_label = if !snapshot.replay_gain_result.active {
+            "RG: Off".to_string()
+        } else if snapshot.replay_gain_result.clipping_prevented {
+            format!(
+                "RG: {} ({:+.1} dB, clip-safe)",
+                snapshot.replay_gain.mode, snapshot.replay_gain_result.applied_db
+            )
+        } else {
+            format!(
+                "RG: {} ({:+.1} dB)",
+                snapshot.replay_gain.mode, snapshot.replay_gain_result.applied_db
+            )
         };
         let queue_label = match (snapshot.track_index, snapshot.track_count) {
             (Some(idx), count) if count > 1 => Some(format!("[{}/{}]", idx + 1, count)),
@@ -230,6 +245,7 @@ impl NowPlayingInfo {
                 audio_info,
                 position_label,
                 volume_label,
+                replay_gain_label,
                 queue_label,
                 last_error: snapshot.last_error.clone(),
                 elapsed: snapshot.position,
@@ -259,6 +275,7 @@ impl NowPlayingInfo {
                 audio_info: "FLAC Lossless Engine Ready".to_string(),
                 position_label,
                 volume_label,
+                replay_gain_label,
                 queue_label,
                 last_error: snapshot.last_error.clone(),
                 elapsed: snapshot.position,

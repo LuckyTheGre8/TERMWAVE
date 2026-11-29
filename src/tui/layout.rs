@@ -935,8 +935,8 @@ fn render_playback_bar(frame: &mut Frame, area: Rect, state: &TuiState) {
         let shuffle_label = if state.shuffle_enabled { "On" } else { "Off" };
         Line::from(Span::styled(
             format!(
-                "{}  |  Shuffle: {shuffle_label}  |  Repeat: {}  |  {}",
-                np.volume_label, state.repeat_mode, np.audio_info
+                "{}  |  {}  |  Shuffle: {shuffle_label}  |  Repeat: {}  |  {}",
+                np.volume_label, np.replay_gain_label, state.repeat_mode, np.audio_info
             ),
             Style::default().fg(Color::DarkGray),
         ))

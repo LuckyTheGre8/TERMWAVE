@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -17,8 +17,8 @@ use rodio::{ChannelCount, Player, SampleRate, Source};
 
 use super::{
     AudioError, AudioOutput, AudioStreamInfo, DEFAULT_VOLUME_STEP, FlacDecoder, OutputDeviceInfo,
-    PlaybackState, SeekCapabilities, TrackQueue, ValidatedAudioFile, VolumeState, prevent_clipping,
-    validate_audio_file,
+    PlaybackState, ReplayGainConfig, ReplayGainResult, SeekCapabilities, TrackQueue,
+    ValidatedAudioFile, VolumeState, compute_replay_gain, prevent_clipping, validate_audio_file,
 };
 
 /// Maximum number of decoded PCM packet buffers kept in flight.
@@ -64,6 +64,10 @@ pub struct PlaybackSnapshot {
     pub has_previous: bool,
     /// Whether the consecutive track in the queue has been preloaded ahead of time.
     pub is_next_preloaded: bool,
+    /// Active ReplayGain configuration (`Off` by default).
+    pub replay_gain: ReplayGainConfig,
+    /// Effective ReplayGain adjustment computed for the active track.
+    pub replay_gain_result: ReplayGainResult,
     /// Error description recorded when playback enters [`PlaybackState::Error`].
     pub last_error: Option<String>,
 }
@@ -176,6 +180,14 @@ struct PlaybackShared {
     state_changed: Condvar,
 }
 
+struct AtomicGain(Arc<AtomicU32>);
+
+impl Default for AtomicGain {
+    fn default() -> Self {
+        Self(Arc::new(AtomicU32::new(1.0_f32.to_bits())))
+    }
+}
+
 #[derive(Default)]
 struct ControllerInner {
     revision: u64,
@@ -186,6 +198,9 @@ struct ControllerInner {
     track_info: Option<PlaybackTrackInfo>,
     last_error: Option<String>,
     volume: VolumeState,
+    replay_gain: ReplayGainConfig,
+    replay_gain_result: ReplayGainResult,
+    replay_gain_bits: AtomicGain,
     seek_capabilities: SeekCapabilities,
     seek_coordinator: Option<Arc<SeekCoordinator>>,
     resume_after_seek: PlaybackState,
@@ -582,8 +597,22 @@ impl ControllerInner {
             has_next: self.queue.as_ref().is_some_and(TrackQueue::has_next),
             has_previous: self.queue.as_ref().is_some_and(TrackQueue::has_previous),
             is_next_preloaded: self.preloaded_next.is_some(),
+            replay_gain: self.replay_gain,
+            replay_gain_result: self.replay_gain_result,
             last_error: self.last_error.clone(),
         }
+    }
+
+    fn refresh_replay_gain(&mut self) {
+        let tags = self
+            .track_info
+            .as_ref()
+            .and_then(|info| info.metadata.replay_gain.as_ref());
+        let result = compute_replay_gain(&self.replay_gain, tags);
+        self.replay_gain_result = result;
+        self.replay_gain_bits
+            .0
+            .store(result.linear_gain.to_bits(), Ordering::Relaxed);
     }
 
     fn commit_state_change(&mut self) {
@@ -1092,6 +1121,40 @@ impl PlaybackController {
         Ok(updated)
     }
 
+    /// Returns the active [`ReplayGainConfig`].
+    pub fn replay_gain_config(&self) -> ReplayGainConfig {
+        self.lock_inner().replay_gain
+    }
+
+    /// Updates ReplayGain mode, preamp, and clipping prevention, recomputing
+    /// the active track's linear multiplier immediately on the audio path.
+    pub fn set_replay_gain_config(
+        &self,
+        config: ReplayGainConfig,
+    ) -> Result<ReplayGainResult, AudioError> {
+        let validated = config.validated()?;
+        let mut inner = self.lock_inner();
+        inner.replay_gain = validated;
+        inner.refresh_replay_gain();
+        let result = inner.replay_gain_result;
+        self.commit_and_notify(inner);
+        Ok(result)
+    }
+
+    /// Cycles ReplayGain mode (`Off` -> `Track` -> `Album` -> `Off`).
+    pub fn cycle_replay_gain_mode(&self) -> ReplayGainResult {
+        let mut inner = self.lock_inner();
+        inner.replay_gain.mode = inner.replay_gain.mode.next();
+        inner.refresh_replay_gain();
+        let result = inner.replay_gain_result;
+        self.commit_and_notify(inner);
+        result
+    }
+
+    pub(crate) fn replay_gain_bits_handle(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.lock_inner().replay_gain_bits.0)
+    }
+
     /// Increases volume by the default 5% step, clamped safely at unity gain (`1.0`).
     pub fn increase_volume(&self) -> f32 {
         self.adjust_volume(DEFAULT_VOLUME_STEP)
@@ -1247,6 +1310,7 @@ impl PlaybackController {
         let mut inner = self.lock_inner();
         inner.track_info = Some(info);
         inner.last_error = None;
+        inner.refresh_replay_gain();
         self.commit_and_notify(inner);
     }
 
@@ -1304,6 +1368,7 @@ impl PlaybackController {
                 sample_rate,
                 duration,
                 Arc::clone(&ready.decoder_done),
+                Arc::clone(&inner.replay_gain_bits.0),
             );
             player.set_volume(effective_volume);
             player.append(source);
@@ -1491,7 +1556,7 @@ impl PlaybackController {
 }
 
 /// Metadata describing an active track and initialized audio output.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlaybackTrackInfo {
     /// Validated local audio file information.
     pub file: ValidatedAudioFile,
@@ -1504,7 +1569,7 @@ pub struct PlaybackTrackInfo {
 }
 
 /// Lifecycle events emitted during local playback.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum PlaybackEvent {
     /// Playback engine transitioned to a new state.
@@ -1858,6 +1923,7 @@ fn play_single_queue_track(
         sample_rate,
         stream_info.duration,
         Arc::clone(&decoder_done),
+        controller.replay_gain_bits_handle(),
     );
 
     let player = Player::connect_new(output.mixer());
@@ -2276,6 +2342,7 @@ struct ChannelAudioSource {
     sample_rate: SampleRate,
     total_duration: Option<Duration>,
     decoder_done: Arc<AtomicBool>,
+    replay_gain_bits: Arc<AtomicU32>,
 }
 
 impl ChannelAudioSource {
@@ -2286,6 +2353,7 @@ impl ChannelAudioSource {
         sample_rate: SampleRate,
         total_duration: Option<Duration>,
         decoder_done: Arc<AtomicBool>,
+        replay_gain_bits: Arc<AtomicU32>,
     ) -> Self {
         Self {
             current_chunk: initial_chunk,
@@ -2296,6 +2364,7 @@ impl ChannelAudioSource {
             sample_rate,
             total_duration,
             decoder_done,
+            replay_gain_bits,
         }
     }
 }
@@ -2311,7 +2380,14 @@ impl Iterator for ChannelAudioSource {
 
         loop {
             if self.offset < self.current_chunk.len() {
-                let sample = prevent_clipping(self.current_chunk[self.offset]);
+                let raw = self.current_chunk[self.offset];
+                let rg = f32::from_bits(self.replay_gain_bits.load(Ordering::Relaxed));
+                let scaled = if rg.is_finite() && (rg - 1.0).abs() > f32::EPSILON {
+                    raw * rg
+                } else {
+                    raw
+                };
+                let sample = prevent_clipping(scaled);
                 self.offset += 1;
                 return Some(sample);
             }
@@ -2370,7 +2446,15 @@ mod tests {
         drop(tx);
         done.store(true, Ordering::Release);
 
-        let src = ChannelAudioSource::new(vec![0.1, 0.2], rx, channels, rate, None, done);
+        let src = ChannelAudioSource::new(
+            vec![0.1, 0.2],
+            rx,
+            channels,
+            rate,
+            None,
+            done,
+            Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+        );
         assert_eq!(src.channels(), channels);
         assert_eq!(src.sample_rate(), rate);
 
@@ -2385,8 +2469,15 @@ mod tests {
         let channels = NonZeroU16::new(2).unwrap();
         let rate = NonZeroU32::new(48_000).unwrap();
 
-        let mut src =
-            ChannelAudioSource::new(vec![0.5, -0.5], rx, channels, rate, None, Arc::clone(&done));
+        let mut src = ChannelAudioSource::new(
+            vec![0.5, -0.5],
+            rx,
+            channels,
+            rate,
+            None,
+            Arc::clone(&done),
+            Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+        );
 
         // Initial stereo frame
         assert_eq!(src.next(), Some(0.5));
@@ -2895,9 +2986,31 @@ mod tests {
             rate,
             None,
             done,
+            Arc::new(AtomicU32::new(1.0_f32.to_bits())),
         );
         let samples: Vec<f32> = src.collect();
         assert_eq!(samples, vec![1.0, -1.0, 0.5, 0.0]);
+    }
+
+    #[test]
+    fn channel_audio_source_applies_replay_gain_and_prevents_clipping() {
+        let (_tx, rx) = mpsc::sync_channel(2);
+        let done = Arc::new(AtomicBool::new(true));
+        let channels = NonZeroU16::new(2).unwrap();
+        let rate = NonZeroU32::new(44_100).unwrap();
+        let gain_bits = Arc::new(AtomicU32::new(0.5_f32.to_bits()));
+
+        let src = ChannelAudioSource::new(
+            vec![0.8, -0.6],
+            rx,
+            channels,
+            rate,
+            None,
+            done,
+            Arc::clone(&gain_bits),
+        );
+        let samples: Vec<f32> = src.collect();
+        assert_eq!(samples, vec![0.4, -0.3]);
     }
 
     #[test]

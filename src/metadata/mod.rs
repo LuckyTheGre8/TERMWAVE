@@ -51,8 +51,31 @@ pub enum MetadataError {
     Io(#[from] std::io::Error),
 }
 
+/// ReplayGain normalization metadata extracted from audio file tags.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ReplayGainMetadata {
+    /// Track gain adjustment in decibels (from `REPLAYGAIN_TRACK_GAIN`).
+    pub track_gain_db: Option<f32>,
+    /// Track linear sample peak (from `REPLAYGAIN_TRACK_PEAK`).
+    pub track_peak: Option<f32>,
+    /// Album gain adjustment in decibels (from `REPLAYGAIN_ALBUM_GAIN`).
+    pub album_gain_db: Option<f32>,
+    /// Album linear sample peak (from `REPLAYGAIN_ALBUM_PEAK`).
+    pub album_peak: Option<f32>,
+}
+
+impl ReplayGainMetadata {
+    /// Returns `true` if at least one ReplayGain tag value is present.
+    pub fn is_empty(&self) -> bool {
+        self.track_gain_db.is_none()
+            && self.track_peak.is_none()
+            && self.album_gain_db.is_none()
+            && self.album_peak.is_none()
+    }
+}
+
 /// Extracted audio track tags and technical stream metadata.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct TrackMetadata {
     /// Track title.
     pub title: Option<String>,
@@ -90,6 +113,8 @@ pub struct TrackMetadata {
     pub has_artwork: bool,
     /// Lightweight summary of the primary embedded artwork, if present and within size limits.
     pub artwork: Option<ArtworkSummary>,
+    /// ReplayGain track/album gain and peak tags, when present.
+    pub replay_gain: Option<ReplayGainMetadata>,
 }
 
 impl TrackMetadata {
@@ -270,6 +295,9 @@ fn parse_tagged_file(tagged_file: &lofty::file::TaggedFile) -> TrackMetadata {
         {
             meta.year = Some(year);
         }
+
+        // ReplayGain tags (Vorbis comments / ID3 TXXX / MP4 freeform)
+        meta.replay_gain = extract_replay_gain_from_tag(tag);
     }
 
     // 3. Embedded artwork summary
@@ -298,6 +326,52 @@ fn parse_year_from_date(date_str: &str) -> Option<u32> {
         }
     }
     None
+}
+
+fn extract_replay_gain_from_tag(tag: &lofty::tag::Tag) -> Option<ReplayGainMetadata> {
+    let mut rg = ReplayGainMetadata::default();
+
+    for item in tag.items() {
+        let Some(value) = item.value().text() else {
+            continue;
+        };
+        match item.key() {
+            ItemKey::ReplayGainTrackGain => {
+                rg.track_gain_db = rg.track_gain_db.or_else(|| parse_replay_gain_db(value));
+            }
+            ItemKey::ReplayGainTrackPeak => {
+                rg.track_peak = rg.track_peak.or_else(|| parse_replay_gain_peak(value));
+            }
+            ItemKey::ReplayGainAlbumGain => {
+                rg.album_gain_db = rg.album_gain_db.or_else(|| parse_replay_gain_db(value));
+            }
+            ItemKey::ReplayGainAlbumPeak => {
+                rg.album_peak = rg.album_peak.or_else(|| parse_replay_gain_peak(value));
+            }
+            _ => {}
+        }
+    }
+
+    if rg.is_empty() { None } else { Some(rg) }
+}
+
+/// Parses a ReplayGain dB string such as `"-6.52 dB"`, `"+1.20 dB"`, or `"-3.0"`.
+pub fn parse_replay_gain_db(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    let numeric = trimmed
+        .strip_suffix("dB")
+        .or_else(|| trimmed.strip_suffix("db"))
+        .or_else(|| trimmed.strip_suffix("DB"))
+        .unwrap_or(trimmed)
+        .trim();
+    let val = numeric.parse::<f32>().ok()?;
+    (val.is_finite() && (-60.0..=60.0).contains(&val)).then_some(val)
+}
+
+/// Parses a ReplayGain linear peak string such as `"0.988525"` (must be finite and `>= 0.0`).
+pub fn parse_replay_gain_peak(raw: &str) -> Option<f32> {
+    let val = raw.trim().parse::<f32>().ok()?;
+    (val.is_finite() && (0.0..=16.0).contains(&val)).then_some(val)
 }
 
 #[cfg(test)]
@@ -423,5 +497,30 @@ mod tests {
         assert_eq!(parse_year_from_date(""), None);
         assert_eq!(parse_year_from_date("12"), None);
         assert_eq!(parse_year_from_date("99999"), None);
+    }
+
+    #[test]
+    fn parses_replay_gain_tags_and_ignores_invalid_values() {
+        assert_eq!(parse_replay_gain_db("-6.52 dB"), Some(-6.52));
+        assert_eq!(parse_replay_gain_db("+1.25db"), Some(1.25));
+        assert_eq!(parse_replay_gain_db(" -3.0 "), Some(-3.0));
+        assert_eq!(parse_replay_gain_db("nan"), None);
+        assert_eq!(parse_replay_gain_db("120 dB"), None);
+
+        assert_eq!(parse_replay_gain_peak("0.988525"), Some(0.988525));
+        assert_eq!(parse_replay_gain_peak("-0.5"), None);
+        assert_eq!(parse_replay_gain_peak("invalid"), None);
+
+        let mut tag = lofty::tag::Tag::new(lofty::tag::TagType::VorbisComments);
+        tag.insert_text(ItemKey::ReplayGainTrackGain, "-5.40 dB".to_string());
+        tag.insert_text(ItemKey::ReplayGainTrackPeak, "0.95".to_string());
+        tag.insert_text(ItemKey::ReplayGainAlbumGain, "-6.10 dB".to_string());
+        tag.insert_text(ItemKey::ReplayGainAlbumPeak, "0.99".to_string());
+
+        let rg = extract_replay_gain_from_tag(&tag).expect("replay gain should be parsed");
+        assert_eq!(rg.track_gain_db, Some(-5.4));
+        assert_eq!(rg.track_peak, Some(0.95));
+        assert_eq!(rg.album_gain_db, Some(-6.1));
+        assert_eq!(rg.album_peak, Some(0.99));
     }
 }

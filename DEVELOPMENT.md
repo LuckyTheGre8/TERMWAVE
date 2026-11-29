@@ -1,8 +1,8 @@
 # Termwave Development Log & Feature Inventory
 
 **Last Updated:** 2026-11-29  
-**Current Roadmap Position:** Phase 35 / 57 (Stage 5 — Advanced Audio Features)  
-**Latest Commit:** Phase 35 (`feat: add detailed audio statistics`)
+**Current Roadmap Position:** Phase 36 / 57 (Stage 5 — Advanced Audio Features)  
+**Latest Commit:** Phase 36 (`feat: add ReplayGain support`)
 
 ---
 
@@ -19,7 +19,7 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 ### Verification Baseline
 - `cargo fmt --check`: Passing
 - `cargo clippy --all-targets -- -D warnings`: 0 warnings
-- `cargo test`: **166 tests passing** (131 unit tests, 11 `flac_decoding` integration tests, 24 `playback_pipeline` integration tests)
+- `cargo test`: **172 tests passing** (137 unit tests, 11 `flac_decoding` integration tests, 24 `playback_pipeline` integration tests)
 - `cargo doc --no-deps`: Clean
 - `cargo build` & `cargo build --release`: Clean
 
@@ -80,7 +80,8 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 | **32** | Themes and settings | `ff0ae4d` `feat: add customizable themes and settings` | Added `TuiTheme` and `SettingsView` (`src/tui/settings.rs` / `src/config/mod.rs`), persisted theme/shortcut preferences to TOML, and configurable keybindings via `resolve_key_action_with_config`. |
 | **33** | Terminal artwork | `efbd5e7` `feat: render album artwork in terminal` | Added `src/tui/artwork.rs` (`TerminalImageProtocol` for Kitty, iTerm2, and text-placeholder fallback, escape-sequence encoding/cleanup, resize invalidation, track caching) and integrated the `Home` artwork pane in `src/tui/layout.rs`. |
 | **34** | Codec and bit-depth information | `2c29ccd` `feat: display audio format information` | Added `channel_layout` & `format_channel_configuration` (`src/audio/decoder.rs`), separated `Source` vs `Decoded` (`32-bit float PCM (f32)`) vs `Output` in `NowPlayingInfo` (`src/tui/now_playing.rs`), `Home` layout (`src/tui/layout.rs`), and CLI playback banner (`src/cli.rs`). |
-| **35** | Audio statistics | `feat: add detailed audio statistics` | Added `format_file_size`, `estimate_bitrate_kbps`, and `format_sample_rate_khz` (`src/audio/decoder.rs`), `AudioStatistics` on `NowPlayingInfo` (`src/tui/now_playing.rs`), and `Stats:` display in `Home` (`src/tui/layout.rs`) and CLI track banner (`src/cli.rs`). |
+| **35** | Audio statistics | `fc0fbe7` `feat: add detailed audio statistics` | Added `format_file_size`, `estimate_bitrate_kbps`, and `format_sample_rate_khz` (`src/audio/decoder.rs`), `AudioStatistics` on `NowPlayingInfo` (`src/tui/now_playing.rs`), and `Stats:` display in `Home` (`src/tui/layout.rs`) and CLI track banner (`src/cli.rs`). |
+| **36** | ReplayGain | `feat: add ReplayGain support` | Added `ReplayGainMetadata` tag parsing (`src/metadata/mod.rs`), `src/audio/replay_gain.rs` (`ReplayGainMode::Off`/`Track`/`Album`, preamp, peak clipping prevention), lock-free `AtomicU32` gain in `ChannelAudioSource`, `PlaybackConfig` persistence, and `RG:` status in `NowPlayingInfo`. |
 
 ---
 
