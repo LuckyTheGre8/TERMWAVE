@@ -8,7 +8,7 @@ use std::io::{ErrorKind, Seek as _, SeekFrom};
 use std::path::Path;
 use std::time::Duration;
 
-use symphonia::core::audio::SampleBuffer;
+use symphonia::core::audio::{Channels, SampleBuffer};
 use symphonia::core::codecs::{CODEC_TYPE_FLAC, CodecParameters, Decoder, DecoderOptions};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
@@ -51,6 +51,8 @@ pub struct AudioStreamInfo {
     pub bits_per_sample: Option<u32>,
     /// Number of channels in the source stream.
     pub channels: u16,
+    /// Human-readable channel layout name when reported by the container/codec (e.g. `"Stereo"`, `"5.1"`).
+    pub channel_layout: Option<String>,
     /// Total number of frames (samples per channel), if known.
     pub total_frames: Option<u64>,
     /// Stream duration derived from `total_frames` and `sample_rate`, if known.
@@ -67,11 +69,84 @@ impl AudioStreamInfo {
             sample_rate: 0,
             bits_per_sample: None,
             channels: 0,
+            channel_layout: None,
             total_frames: None,
             duration: None,
             seekable: false,
         }
     }
+
+    /// Returns a human-readable channel configuration string (e.g. `"2 ch (Stereo)"`).
+    pub fn channel_configuration(&self) -> String {
+        format_channel_configuration(self.channels, self.channel_layout.as_deref())
+    }
+
+    /// Returns the decoded PCM sample representation produced by [`FlacDecoder`].
+    ///
+    /// This is intentionally distinct from [`Self::bits_per_sample`], which describes the
+    /// encoded source stream before decoding to normalized floating-point PCM.
+    pub fn decoded_sample_format(&self) -> &'static str {
+        "32-bit float PCM (f32)"
+    }
+
+    /// Returns the source bit depth label when available, or `"Unavailable"`.
+    pub fn bit_depth_label(&self) -> String {
+        self.bits_per_sample
+            .map_or_else(|| "Unavailable".to_string(), |bits| format!("{bits}-bit"))
+    }
+}
+
+/// Formats a channel count and optional layout name into a user-facing channel configuration.
+pub fn format_channel_configuration(channels: u16, layout: Option<&str>) -> String {
+    if let Some(name) = layout.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("{channels} ch ({name})");
+    }
+    match channels {
+        1 => "1 ch (Mono)".to_string(),
+        2 => "2 ch (Stereo)".to_string(),
+        n => format!("{n} ch"),
+    }
+}
+
+/// Maps Symphonia [`Channels`] bitflags to a standard channel layout label when recognized.
+pub(crate) fn detect_channel_layout(channels: Channels) -> Option<String> {
+    let mono_left = Channels::FRONT_LEFT;
+    let mono_center = Channels::FRONT_CENTRE;
+    let stereo = Channels::FRONT_LEFT | Channels::FRONT_RIGHT;
+    let layout_2_1 = stereo | Channels::LFE1;
+    let layout_3_0 = stereo | Channels::FRONT_CENTRE;
+    let quad = stereo | Channels::REAR_LEFT | Channels::REAR_RIGHT;
+    let quad_side = stereo | Channels::SIDE_LEFT | Channels::SIDE_RIGHT;
+    let surround_5_0 = layout_3_0 | Channels::REAR_LEFT | Channels::REAR_RIGHT;
+    let surround_5_0_side = layout_3_0 | Channels::SIDE_LEFT | Channels::SIDE_RIGHT;
+    let surround_5_1 = surround_5_0 | Channels::LFE1;
+    let surround_5_1_side = surround_5_0_side | Channels::LFE1;
+    let surround_6_1 = surround_5_1 | Channels::REAR_CENTRE;
+    let surround_7_1 = surround_5_1 | Channels::SIDE_LEFT | Channels::SIDE_RIGHT;
+
+    let label = if channels == mono_left || channels == mono_center {
+        "Mono"
+    } else if channels == stereo {
+        "Stereo"
+    } else if channels == layout_2_1 {
+        "2.1"
+    } else if channels == layout_3_0 {
+        "3.0"
+    } else if channels == quad || channels == quad_side {
+        "Quad"
+    } else if channels == surround_5_0 || channels == surround_5_0_side {
+        "5.0"
+    } else if channels == surround_5_1 || channels == surround_5_1_side {
+        "5.1"
+    } else if channels == surround_6_1 {
+        "6.1"
+    } else if channels == surround_7_1 {
+        "7.1"
+    } else {
+        return None;
+    };
+
+    Some(label.to_string())
 }
 
 /// Streaming FLAC decoder backed by any [`MediaSource`].
@@ -473,12 +548,14 @@ pub(crate) fn extract_stream_info(params: &CodecParameters) -> Result<AudioStrea
 
     let total_frames = params.n_frames;
     let duration = total_frames.map(|frames| frames_to_duration(frames, sample_rate));
+    let channel_layout = detect_channel_layout(channels_layout);
 
     Ok(AudioStreamInfo {
         codec: "FLAC",
         sample_rate,
         bits_per_sample: params.bits_per_sample,
         channels,
+        channel_layout,
         total_frames,
         duration,
         seekable: false,
@@ -662,5 +739,36 @@ mod tests {
         assert_eq!(duration_to_frames(Duration::from_secs(2), 96_000), 192_000);
         assert_eq!(frames_to_duration(100, 0), Duration::ZERO);
         assert_eq!(duration_to_frames(Duration::from_secs(1), 0), 0);
+    }
+
+    #[test]
+    fn detects_channel_layouts_and_formats_decoded_representation() {
+        let mut params = valid_flac_params();
+        let stereo = extract_stream_info(&params).unwrap();
+        assert_eq!(stereo.channel_layout.as_deref(), Some("Stereo"));
+        assert_eq!(stereo.channel_configuration(), "2 ch (Stereo)");
+        assert_eq!(stereo.bit_depth_label(), "24-bit");
+        assert_eq!(stereo.decoded_sample_format(), "32-bit float PCM (f32)");
+
+        params.with_channels(
+            Channels::FRONT_LEFT
+                | Channels::FRONT_RIGHT
+                | Channels::FRONT_CENTRE
+                | Channels::LFE1
+                | Channels::REAR_LEFT
+                | Channels::REAR_RIGHT,
+        );
+        let surround = extract_stream_info(&params).unwrap();
+        assert_eq!(surround.channel_layout.as_deref(), Some("5.1"));
+        assert_eq!(surround.channel_configuration(), "6 ch (5.1)");
+
+        let mut no_bps = CodecParameters::new();
+        no_bps
+            .for_codec(CODEC_TYPE_FLAC)
+            .with_sample_rate(44_100)
+            .with_channels(Channels::FRONT_LEFT);
+        let mono = extract_stream_info(&no_bps).unwrap();
+        assert_eq!(mono.channel_configuration(), "1 ch (Mono)");
+        assert_eq!(mono.bit_depth_label(), "Unavailable");
     }
 }

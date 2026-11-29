@@ -1,8 +1,8 @@
 # Termwave Development Log & Feature Inventory
 
 **Last Updated:** 2026-11-29  
-**Current Roadmap Position:** Phase 33 / 57 (Stage 4 / Milestone 4 Complete)  
-**Latest Commit:** Phase 33 (`feat: render album artwork in terminal`)
+**Current Roadmap Position:** Phase 34 / 57 (Stage 5 — Advanced Audio Features)  
+**Latest Commit:** Phase 34 (`feat: display audio format information`)
 
 ---
 
@@ -19,7 +19,7 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 ### Verification Baseline
 - `cargo fmt --check`: Passing
 - `cargo clippy --all-targets -- -D warnings`: 0 warnings
-- `cargo test`: **164 tests passing** (129 unit tests, 11 `flac_decoding` integration tests, 24 `playback_pipeline` integration tests)
+- `cargo test`: **165 tests passing** (130 unit tests, 11 `flac_decoding` integration tests, 24 `playback_pipeline` integration tests)
 - `cargo doc --no-deps`: Clean
 - `cargo build` & `cargo build --release`: Clean
 
@@ -78,7 +78,8 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 | **30** | Playback queue | `9f1965e` `feat: add interactive playback queue` | Added `QueueSnapshot` synchronization on `PlaybackController`/`TrackQueue`, interactive `Queue` section display (active + upcoming tracks), and TUI actions to add (`a`), remove (`d`/`Del`), reorder (`K`/`J`), clear (`c`), and jump (`Enter`). |
 | **31** | Search interface | `feat: add interactive library search` | Added `src/tui/search.rs` (`SearchViewState`, `SearchResultItem`), `/` interactive query input mode (`text_input_active`), category-badged results (`[Track]`, `[Artist]`, `[Album]`), and keyboard result navigation & enqueuing. |
 | **32** | Themes and settings | `ff0ae4d` `feat: add customizable themes and settings` | Added `TuiTheme` and `SettingsView` (`src/tui/settings.rs` / `src/config/mod.rs`), persisted theme/shortcut preferences to TOML, and configurable keybindings via `resolve_key_action_with_config`. |
-| **33** | Terminal artwork | `feat: render album artwork in terminal` | Added `src/tui/artwork.rs` (`TerminalImageProtocol` for Kitty, iTerm2, and text-placeholder fallback, escape-sequence encoding/cleanup, resize invalidation, track caching) and integrated the `Home` artwork pane in `src/tui/layout.rs`. |
+| **33** | Terminal artwork | `efbd5e7` `feat: render album artwork in terminal` | Added `src/tui/artwork.rs` (`TerminalImageProtocol` for Kitty, iTerm2, and text-placeholder fallback, escape-sequence encoding/cleanup, resize invalidation, track caching) and integrated the `Home` artwork pane in `src/tui/layout.rs`. |
+| **34** | Codec and bit-depth information | `feat: display audio format information` | Added `channel_layout` & `format_channel_configuration` (`src/audio/decoder.rs`), separated `Source` vs `Decoded` (`32-bit float PCM (f32)`) vs `Output` in `NowPlayingInfo` (`src/tui/now_playing.rs`), `Home` layout (`src/tui/layout.rs`), and CLI playback banner (`src/cli.rs`). |
 
 ---
 

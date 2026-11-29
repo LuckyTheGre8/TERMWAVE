@@ -550,7 +550,15 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
                     Style::default().fg(Color::Gray),
                 )));
                 lines.push(Line::from(Span::styled(
-                    format!("Audio:  {}", np.audio_info),
+                    format!("Source:  {}", np.source_format_label),
+                    Style::default().fg(Color::DarkGray),
+                )));
+                lines.push(Line::from(Span::styled(
+                    format!("Decoded: {}", np.decoded_format_label),
+                    Style::default().fg(Color::DarkGray),
+                )));
+                lines.push(Line::from(Span::styled(
+                    format!("Output:  {}", np.output_format_label),
                     Style::default().fg(Color::DarkGray),
                 )));
             }

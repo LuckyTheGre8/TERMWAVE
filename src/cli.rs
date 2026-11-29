@@ -417,10 +417,7 @@ fn execute_play(
 
 fn print_track_info(info: &PlaybackTrackInfo, track_index: Option<usize>, track_count: usize) {
     let display_name = info.metadata.display_title(&info.file.path);
-    let bit_depth = info
-        .stream
-        .bits_per_sample
-        .map_or_else(|| "unknown".to_string(), |bits| format!("{bits}-bit"));
+    let bit_depth = info.stream.bit_depth_label();
     let duration = info
         .stream
         .duration
@@ -453,12 +450,21 @@ fn print_track_info(info: &PlaybackTrackInfo, track_index: Option<usize>, track_
         info.stream.codec,
         info.stream.sample_rate,
         bit_depth,
-        format_channels(info.stream.channels),
+        info.stream.channel_configuration(),
         duration
     );
     println!(
-        "Output:  {} | {} Hz | {} ch | {}",
-        info.output.name, info.output.sample_rate, info.output.channels, info.output.sample_format
+        "Decoded: {} | {} Hz | {}",
+        info.stream.decoded_sample_format(),
+        info.stream.sample_rate,
+        info.stream.channel_configuration(),
+    );
+    println!(
+        "Output:  {} | {} Hz | {} | {}",
+        info.output.name,
+        info.output.sample_rate,
+        crate::audio::format_channel_configuration(info.output.channels, None),
+        info.output.sample_format
     );
     if let Some(artwork) = &info.metadata.artwork {
         println!("Artwork: {}", artwork.display_label());
@@ -497,14 +503,6 @@ fn print_snapshot_status(snapshot: &crate::audio::PlaybackSnapshot) {
     );
     if let Some(err) = &snapshot.last_error {
         println!("Error:   {err}");
-    }
-}
-
-fn format_channels(channels: u16) -> String {
-    match channels {
-        1 => "1 ch (Mono)".to_string(),
-        2 => "2 ch (Stereo)".to_string(),
-        count => format!("{count} ch"),
     }
 }
 
@@ -614,9 +612,18 @@ mod tests {
     fn formats_duration_and_channels_cleanly() {
         assert_eq!(format_duration(Duration::from_millis(100)), "00:00.10");
         assert_eq!(format_duration(Duration::from_secs(125)), "02:05.00");
-        assert_eq!(format_channels(1), "1 ch (Mono)");
-        assert_eq!(format_channels(2), "2 ch (Stereo)");
-        assert_eq!(format_channels(6), "6 ch");
+        assert_eq!(
+            crate::audio::format_channel_configuration(1, None),
+            "1 ch (Mono)"
+        );
+        assert_eq!(
+            crate::audio::format_channel_configuration(2, None),
+            "2 ch (Stereo)"
+        );
+        assert_eq!(
+            crate::audio::format_channel_configuration(6, Some("5.1")),
+            "6 ch (5.1)"
+        );
     }
 
     #[test]

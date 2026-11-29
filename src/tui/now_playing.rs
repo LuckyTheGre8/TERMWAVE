@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use ratatui::style::Color;
 
-use crate::audio::{PlaybackSnapshot, PlaybackState};
+use crate::audio::{PlaybackSnapshot, PlaybackState, format_channel_configuration};
 
 /// Formatted now-playing display fields derived from a [`PlaybackSnapshot`].
 #[derive(Debug, Clone, PartialEq)]
@@ -25,7 +25,19 @@ pub struct NowPlayingInfo {
     pub artist: String,
     /// Album title with optional year (falls back to `"Unknown Album"` when a track is loaded).
     pub album: String,
-    /// Source codec/sample-rate/bit-depth/channels vs output sample rate summary.
+    /// Source codec name (e.g. `"FLAC"`), or `"—"` when idle.
+    pub codec_label: String,
+    /// Source bit depth when available (e.g. `"24-bit"` or `"Unavailable"`), or `"—"` when idle.
+    pub bit_depth_label: String,
+    /// Source channel configuration (e.g. `"2 ch (Stereo)"`, `"6 ch (5.1)"`), or `"—"` when idle.
+    pub channel_config_label: String,
+    /// Full encoded source format summary (codec, bit depth, sample rate, channels).
+    pub source_format_label: String,
+    /// Decoded PCM representation summary distinct from the encoded source format.
+    pub decoded_format_label: String,
+    /// Active system audio output format summary (sample rate, channels, backend sample format).
+    pub output_format_label: String,
+    /// Compact one-line audio summary for the bottom playback bar.
     pub audio_info: String,
     /// Formatted `elapsed / total` duration string.
     pub position_label: String,
@@ -82,16 +94,39 @@ impl NowPlayingInfo {
                 None => base_album,
             };
 
-            let bit_depth = track
-                .stream
-                .bits_per_sample
-                .map_or_else(|| "?-bit".to_string(), |b| format!("{b}-bit"));
+            let codec_label = track.stream.codec.to_string();
+            let bit_depth_label = track.stream.bit_depth_label();
+            let channel_config_label = track.stream.channel_configuration();
             let src_rate = format_khz(track.stream.sample_rate);
             let out_rate = format_khz(track.output.sample_rate);
-            let audio_info = format!(
-                "{} {}/{} {}ch -> Out {}",
-                track.stream.codec, bit_depth, src_rate, track.stream.channels, out_rate
+            let out_channels = format_channel_configuration(track.output.channels, None);
+
+            let source_format_label = match track.stream.bits_per_sample {
+                Some(bits) => {
+                    format!("{codec_label} • {bits}-bit • {src_rate} • {channel_config_label}")
+                }
+                None => format!(
+                    "{codec_label} • {src_rate} • {channel_config_label} (bit depth unavailable)"
+                ),
+            };
+            let decoded_format_label = format!(
+                "{} • {src_rate} • {channel_config_label}",
+                track.stream.decoded_sample_format()
             );
+            let output_format_label = format!(
+                "{out_rate} • {out_channels} • {}",
+                track.output.sample_format
+            );
+            let audio_info = match track.stream.bits_per_sample {
+                Some(bits) => format!(
+                    "{codec_label} {bits}-bit/{src_rate} {channel_config_label} [f32 PCM] -> Out {out_rate} ({})",
+                    track.output.sample_format
+                ),
+                None => format!(
+                    "{codec_label} {src_rate} {channel_config_label} [f32 PCM] -> Out {out_rate} ({})",
+                    track.output.sample_format
+                ),
+            };
 
             Self {
                 state: snapshot.state,
@@ -101,6 +136,12 @@ impl NowPlayingInfo {
                 title,
                 artist,
                 album,
+                codec_label,
+                bit_depth_label,
+                channel_config_label,
+                source_format_label,
+                decoded_format_label,
+                output_format_label,
                 audio_info,
                 position_label,
                 volume_label,
@@ -122,6 +163,12 @@ impl NowPlayingInfo {
                 title: "No track loaded".to_string(),
                 artist: "—".to_string(),
                 album: "—".to_string(),
+                codec_label: "—".to_string(),
+                bit_depth_label: "—".to_string(),
+                channel_config_label: "—".to_string(),
+                source_format_label: "No source stream".to_string(),
+                decoded_format_label: "32-bit float PCM (f32) idle".to_string(),
+                output_format_label: "Not initialized".to_string(),
                 audio_info: "FLAC Lossless Engine Ready".to_string(),
                 position_label,
                 volume_label,
@@ -241,6 +288,7 @@ mod tests {
                 codec: "FLAC",
                 sample_rate: 96_000,
                 channels: 2,
+                channel_layout: Some("Stereo".to_string()),
                 bits_per_sample: Some(24),
                 duration: Some(Duration::from_secs(240)),
                 total_frames: Some(96_000 * 240),
@@ -274,7 +322,22 @@ mod tests {
         assert_eq!(np.title, "Midnight Groove");
         assert_eq!(np.artist, "Acoustic Wave");
         assert_eq!(np.album, "Late Night Sessions (2024)");
-        assert_eq!(np.audio_info, "FLAC 24-bit/96 kHz 2ch -> Out 48 kHz");
+        assert_eq!(np.codec_label, "FLAC");
+        assert_eq!(np.bit_depth_label, "24-bit");
+        assert_eq!(np.channel_config_label, "2 ch (Stereo)");
+        assert_eq!(
+            np.source_format_label,
+            "FLAC • 24-bit • 96 kHz • 2 ch (Stereo)"
+        );
+        assert_eq!(
+            np.decoded_format_label,
+            "32-bit float PCM (f32) • 96 kHz • 2 ch (Stereo)"
+        );
+        assert_eq!(np.output_format_label, "48 kHz • 2 ch (Stereo) • f32");
+        assert_eq!(
+            np.audio_info,
+            "FLAC 24-bit/96 kHz 2 ch (Stereo) [f32 PCM] -> Out 48 kHz (f32)"
+        );
         assert_eq!(np.position_label, "01:05 / 04:00");
         assert_eq!(np.volume_label, "Vol 85%");
         assert_eq!(np.queue_label.as_deref(), Some("[2/5]"));
@@ -296,6 +359,25 @@ mod tests {
         assert!(!idle.has_track);
         assert_eq!(idle.state_label, "Stopped");
         assert_eq!(idle.title, "No track loaded");
+        assert_eq!(idle.codec_label, "—");
+        assert_eq!(idle.bit_depth_label, "—");
+        assert_eq!(idle.channel_config_label, "—");
+        assert_eq!(idle.source_format_label, "No source stream");
+        assert_eq!(idle.decoded_format_label, "32-bit float PCM (f32) idle");
+
+        let mut no_bps_snap = sample_snapshot(TrackMetadata::default(), PlaybackState::Playing);
+        if let Some(track) = &mut no_bps_snap.track {
+            track.stream.bits_per_sample = None;
+            track.stream.channels = 6;
+            track.stream.channel_layout = Some("5.1".to_string());
+        }
+        let no_bps_np = NowPlayingInfo::from_snapshot(&no_bps_snap);
+        assert_eq!(no_bps_np.bit_depth_label, "Unavailable");
+        assert_eq!(no_bps_np.channel_config_label, "6 ch (5.1)");
+        assert_eq!(
+            no_bps_np.source_format_label,
+            "FLAC • 96 kHz • 6 ch (5.1) (bit depth unavailable)"
+        );
     }
 
     #[test]

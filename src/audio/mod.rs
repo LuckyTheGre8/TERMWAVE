@@ -16,7 +16,9 @@ use std::fmt;
 use std::path::PathBuf;
 use thiserror::Error;
 
-pub use decoder::{AudioStreamInfo, DEFAULT_SEEK_STEP, FlacDecoder, SeekCapabilities};
+pub use decoder::{
+    AudioStreamInfo, DEFAULT_SEEK_STEP, FlacDecoder, SeekCapabilities, format_channel_configuration,
+};
 pub use output::{AudioOutput, OutputDeviceInfo, detect_default_output_device};
 pub use playback::{
     PlaybackController, PlaybackEvent, PlaybackSnapshot, PlaybackSummary, PlaybackTrackInfo,
