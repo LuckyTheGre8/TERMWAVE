@@ -11,6 +11,7 @@ pub mod now_playing;
 pub mod terminal;
 
 use std::io::{self, IsTerminal};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -20,7 +21,7 @@ use ratatui::Frame;
 use ratatui::backend::Backend;
 use thiserror::Error;
 
-use crate::audio::{PlaybackController, PlaybackSnapshot};
+use crate::audio::{AudioError, PlaybackController, PlaybackSnapshot, QueueSnapshot};
 use crate::library::{LibraryDatabase, LibraryError};
 
 pub use browser::{LibraryBrowser, ListCursor};
@@ -34,6 +35,35 @@ pub use terminal::{TuiTerminal, install_panic_restore_hook, restore_terminal_sta
 
 /// Default event polling interval for the TUI rendering loop.
 pub const DEFAULT_TICK_RATE: Duration = Duration::from_millis(250);
+
+/// Number of rows moved by a page-up / page-down key in list views.
+pub const QUEUE_PAGE_STEP: usize = 10;
+
+/// Direction of a list navigation request resolved from a keyboard shortcut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NavDirection {
+    /// Move selection up by one row.
+    Up,
+    /// Move selection down by one row.
+    Down,
+    /// Move selection up by one page.
+    PageUp,
+    /// Move selection down by one page.
+    PageDown,
+    /// Jump to the first row.
+    First,
+    /// Jump to the last row.
+    Last,
+}
+
+/// Direction a queue entry is moved by `J` / `K`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueMoveDirection {
+    /// Move the entry one position earlier in the queue.
+    Up,
+    /// Move the entry one position later in the queue.
+    Down,
+}
 
 /// Errors produced by the terminal user interface subsystem.
 #[derive(Debug, Error)]
@@ -78,6 +108,8 @@ pub struct TuiState {
     pub library: LibraryBrowser,
     /// Latest centralized playback snapshot synchronized from `PlaybackController`.
     pub playback: PlaybackSnapshot,
+    /// Latest playback queue contents synchronized from `PlaybackController`.
+    pub queue: QueueSnapshot,
     /// Whether the `?` keyboard shortcuts help overlay is visible.
     pub show_help: bool,
     /// Whether queue shuffle is enabled.
@@ -86,6 +118,8 @@ pub struct TuiState {
     pub repeat_mode: RepeatMode,
     /// Whether a text input widget (e.g. search box) currently captures character keys.
     pub text_input_active: bool,
+    /// Selection cursor for the Queue section.
+    queue_cursor: ListCursor,
 }
 
 impl Default for TuiState {
@@ -106,10 +140,12 @@ impl TuiState {
             focus: FocusRegion::default(),
             library: LibraryBrowser::default(),
             playback: PlaybackController::new().snapshot(),
+            queue: QueueSnapshot::default(),
             show_help: false,
             shuffle_enabled: false,
             repeat_mode: RepeatMode::default(),
             text_input_active: false,
+            queue_cursor: ListCursor::default(),
         }
     }
 
@@ -146,6 +182,110 @@ impl TuiState {
     /// Builds a formatted [`NowPlayingInfo`] view model from the current snapshot.
     pub fn now_playing(&self) -> NowPlayingInfo {
         NowPlayingInfo::from_snapshot(&self.playback)
+    }
+
+    /// Synchronizes playback queue contents, clamping the queue cursor and
+    /// marking the UI for redraw only when the queue actually changed.
+    pub fn sync_queue(&mut self, snapshot: QueueSnapshot) {
+        let changed = self.queue != snapshot;
+        self.queue = snapshot;
+        self.queue_cursor.clamp(self.queue.len());
+        if changed {
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Returns the number of tracks in the playback queue.
+    pub fn queue_len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Returns the selected queue position, or `None` when the queue is empty.
+    pub fn selected_queue_index(&self) -> Option<usize> {
+        if self.queue.is_empty() {
+            None
+        } else {
+            Some(self.queue_cursor.index(self.queue.len()))
+        }
+    }
+
+    /// Returns the track path selected in the active library section, if any.
+    ///
+    /// Only sections backed by individual tracks can enqueue a single item.
+    pub fn selected_library_track_path(&self) -> Option<PathBuf> {
+        self.library.selected_track_path(self.active_section)
+    }
+
+    /// Applies a resolved [`TuiAction`] to `controller`, keeping UI state and the
+    /// playback queue in sync afterward.
+    ///
+    /// Queue and playback mutations are best-effort: invalid transitions (for
+    /// example seeking while stopped, or clearing the queue mid-playback) are
+    /// reported to the caller instead of aborting the render loop.
+    pub fn dispatch_controller_action(
+        &mut self,
+        action: TuiAction,
+        controller: &PlaybackController,
+    ) -> Result<(), AudioError> {
+        let result = match action {
+            TuiAction::QueueAddSelected => match self.selected_library_track_path() {
+                Some(path) => controller.enqueue(path).map(|_| ()),
+                None => Ok(()),
+            },
+            TuiAction::QueueRemoveSelected => match self.selected_queue_index() {
+                Some(index) => controller.remove_from_queue(index).map(|_| ()),
+                None => Ok(()),
+            },
+            TuiAction::QueueMoveUp => {
+                self.move_selected_queue_entry(controller, QueueMoveDirection::Up)
+            }
+            TuiAction::QueueMoveDown => {
+                self.move_selected_queue_entry(controller, QueueMoveDirection::Down)
+            }
+            TuiAction::QueueClear => {
+                if self.queue.is_empty() {
+                    Ok(())
+                } else {
+                    controller.clear_queue()
+                }
+            }
+            TuiAction::SelectOrPlay if self.active_section == NavSection::Queue => {
+                match self.selected_queue_index() {
+                    Some(index) => controller.jump_to_queue_index(index).map(|_| ()),
+                    None => Ok(()),
+                }
+            }
+            other => {
+                dispatch_playback_action(other, controller);
+                Ok(())
+            }
+        };
+
+        self.sync_playback(controller.snapshot());
+        self.sync_queue(controller.queue_snapshot());
+        result
+    }
+
+    /// Moves the selected queue entry one position, keeping the cursor on it.
+    fn move_selected_queue_entry(
+        &mut self,
+        controller: &PlaybackController,
+        direction: QueueMoveDirection,
+    ) -> Result<(), AudioError> {
+        let Some(index) = self.selected_queue_index() else {
+            return Ok(());
+        };
+        let target = match direction {
+            QueueMoveDirection::Up => index.checked_sub(1),
+            QueueMoveDirection::Down => index.checked_add(1).filter(|&i| i < self.queue.len()),
+        };
+        let Some(target) = target else {
+            return Ok(());
+        };
+
+        controller.move_in_queue(index, target)?;
+        self.queue_cursor = ListCursor::at(target);
+        Ok(())
     }
 
     /// Processes a single [`TuiInputEvent`], updates UI state, and returns the
@@ -192,34 +332,36 @@ impl TuiState {
             }
             TuiAction::SidebarUp => {
                 self.active_section = self.active_section.previous();
+                self.sync_queue_cursor_to_active_track();
                 self.needs_redraw = true;
             }
             TuiAction::SidebarDown => {
                 self.active_section = self.active_section.next();
+                self.sync_queue_cursor_to_active_track();
                 self.needs_redraw = true;
             }
             TuiAction::ListUp => {
-                self.library.select_previous(self.active_section);
+                self.navigate_list(NavDirection::Up);
                 self.needs_redraw = true;
             }
             TuiAction::ListDown => {
-                self.library.select_next(self.active_section);
+                self.navigate_list(NavDirection::Down);
                 self.needs_redraw = true;
             }
             TuiAction::ListPageUp => {
-                self.library.page_up(self.active_section, 10);
+                self.navigate_list(NavDirection::PageUp);
                 self.needs_redraw = true;
             }
             TuiAction::ListPageDown => {
-                self.library.page_down(self.active_section, 10);
+                self.navigate_list(NavDirection::PageDown);
                 self.needs_redraw = true;
             }
             TuiAction::ListFirst => {
-                self.library.select_first(self.active_section);
+                self.navigate_list(NavDirection::First);
                 self.needs_redraw = true;
             }
             TuiAction::ListLast => {
-                self.library.select_last(self.active_section);
+                self.navigate_list(NavDirection::Last);
                 self.needs_redraw = true;
             }
             TuiAction::ToggleShuffle => {
@@ -251,7 +393,48 @@ impl TuiState {
             | TuiAction::VolumeDown
             | TuiAction::ToggleMute
             | TuiAction::ToggleFavorite
+            | TuiAction::QueueAddSelected
+            | TuiAction::QueueRemoveSelected
+            | TuiAction::QueueMoveUp
+            | TuiAction::QueueMoveDown
+            | TuiAction::QueueClear
             | TuiAction::Noop => {}
+        }
+    }
+
+    /// Routes list navigation to the queue cursor when the Queue section is
+    /// active, and to the library browser otherwise.
+    fn navigate_list(&mut self, direction: NavDirection) {
+        if self.active_section == NavSection::Queue {
+            let len = self.queue.len();
+            match direction {
+                NavDirection::Up => self.queue_cursor.previous(len),
+                NavDirection::Down => self.queue_cursor.next(len),
+                NavDirection::PageUp => self.queue_cursor.page_up(len, QUEUE_PAGE_STEP),
+                NavDirection::PageDown => self.queue_cursor.page_down(len, QUEUE_PAGE_STEP),
+                NavDirection::First => self.queue_cursor.first(),
+                NavDirection::Last => self.queue_cursor.last(len),
+            }
+            return;
+        }
+
+        match direction {
+            NavDirection::Up => self.library.select_previous(self.active_section),
+            NavDirection::Down => self.library.select_next(self.active_section),
+            NavDirection::PageUp => self.library.page_up(self.active_section, QUEUE_PAGE_STEP),
+            NavDirection::PageDown => self.library.page_down(self.active_section, QUEUE_PAGE_STEP),
+            NavDirection::First => self.library.select_first(self.active_section),
+            NavDirection::Last => self.library.select_last(self.active_section),
+        }
+    }
+
+    /// Parks the queue cursor on the active track when the Queue section is opened.
+    fn sync_queue_cursor_to_active_track(&mut self) {
+        if self.active_section != NavSection::Queue {
+            return;
+        }
+        if let Some(index) = self.queue.current_index.filter(|&i| i < self.queue.len()) {
+            self.queue_cursor = ListCursor::at(index);
         }
     }
 }
@@ -300,6 +483,7 @@ pub fn run_tui_loop_with_controller<B: Backend>(
 ) -> Result<TuiState, TuiError> {
     let mut state = TuiState::new();
     state.sync_playback(controller.snapshot());
+    state.sync_queue(controller.queue_snapshot());
     if let Ok(area) = terminal.inner().size() {
         state.terminal_size = (area.width, area.height);
     }
@@ -320,8 +504,9 @@ pub fn run_tui_loop_with_controller<B: Backend>(
             match event::read()? {
                 Event::Key(key) => {
                     let action = state.handle_event(TuiInputEvent::Key(key));
-                    dispatch_playback_action(action, controller);
-                    state.sync_playback(controller.snapshot());
+                    // Queue/playback rejections are non-fatal: the next tick
+                    // re-synchronizes from the controller's authoritative state.
+                    let _ = state.dispatch_controller_action(action, controller);
                 }
                 Event::Resize(cols, rows) => {
                     state.handle_event(TuiInputEvent::Resize(cols, rows));
@@ -333,6 +518,7 @@ pub fn run_tui_loop_with_controller<B: Backend>(
         if last_tick.elapsed() >= tick_rate {
             state.handle_event(TuiInputEvent::Tick);
             state.sync_playback(controller.snapshot());
+            state.sync_queue(controller.queue_snapshot());
             last_tick = Instant::now();
         }
     }
@@ -602,6 +788,173 @@ mod tests {
         )));
         assert_eq!(state.active_section, NavSection::Library);
         assert_eq!(state.focus, FocusRegion::MainContent);
+    }
+
+    #[test]
+    fn drives_queue_add_remove_reorder_and_clear_through_the_tui() {
+        use crate::audio::PlaybackController;
+
+        let db = LibraryDatabase::open_in_memory().unwrap();
+        for (index, name) in ["one.flac", "two.flac", "three.flac"].iter().enumerate() {
+            db.upsert_track(&crate::library::NewTrackRecord {
+                source_path: format!("/music/{name}"),
+                title: Some(name.trim_end_matches(".flac").to_string()),
+                artist: Some("Artist".to_string()),
+                album: Some("Album".to_string()),
+                album_artist: None,
+                artist_id: None,
+                album_id: None,
+                genre: None,
+                duration_ms: Some(180_000),
+                codec: "FLAC".to_string(),
+                sample_rate: Some(44_100),
+                bit_depth: Some(16),
+                channels: Some(2),
+                file_size: 1000,
+                track_number: Some(index as u32 + 1),
+                disc_number: Some(1),
+                last_modified: Some(1),
+            })
+            .unwrap();
+        }
+
+        let mut state = TuiState::from_database(&db).unwrap();
+        state.terminal_size = (100, 30);
+        state.focus = FocusRegion::MainContent;
+        let controller = PlaybackController::new();
+
+        // 'a' appends the selected library track and the queue view reflects it.
+        state
+            .dispatch_controller_action(TuiAction::QueueAddSelected, &controller)
+            .unwrap();
+        assert_eq!(state.queue_len(), 1);
+        assert_eq!(
+            state.selected_library_track_path(),
+            Some(std::path::PathBuf::from("/music/one.flac"))
+        );
+
+        // Move the library selection and append two more tracks.
+        state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Down,
+            KeyModifiers::NONE,
+        )));
+        state
+            .dispatch_controller_action(TuiAction::QueueAddSelected, &controller)
+            .unwrap();
+        state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Down,
+            KeyModifiers::NONE,
+        )));
+        state
+            .dispatch_controller_action(TuiAction::QueueAddSelected, &controller)
+            .unwrap();
+        assert_eq!(state.queue_len(), 3);
+        assert_eq!(controller.track_count(), 3);
+
+        // The Queue section renders queued entries with the active track marked.
+        state.active_section = NavSection::Queue;
+        state.focus = FocusRegion::MainContent;
+        let rendered = render_to_string(100, 30, &state);
+        assert!(rendered.contains("one.flac"));
+        assert!(rendered.contains("three.flac"));
+        assert!(rendered.contains("[playing]"));
+        assert!(rendered.contains("Queue (1/3)"));
+
+        // Up/Down in the Queue section moves the queue cursor, not the library.
+        let library_index_before = state.library.selected_index(NavSection::Library);
+        state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Down,
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(state.selected_queue_index(), Some(1));
+        assert_eq!(
+            state.library.selected_index(NavSection::Library),
+            library_index_before
+        );
+
+        // 'J' moves the selected entry down and the cursor follows it.
+        state
+            .dispatch_controller_action(TuiAction::QueueMoveDown, &controller)
+            .unwrap();
+        assert_eq!(state.selected_queue_index(), Some(2));
+        assert_eq!(
+            controller.queue_snapshot().tracks,
+            vec![
+                std::path::PathBuf::from("/music/one.flac"),
+                std::path::PathBuf::from("/music/three.flac"),
+                std::path::PathBuf::from("/music/two.flac"),
+            ]
+        );
+
+        // 'K' moves it back up.
+        state
+            .dispatch_controller_action(TuiAction::QueueMoveUp, &controller)
+            .unwrap();
+        assert_eq!(state.selected_queue_index(), Some(1));
+        assert_eq!(
+            controller.queue_snapshot().tracks[1],
+            std::path::PathBuf::from("/music/two.flac")
+        );
+
+        // 'd' removes the selected entry.
+        state
+            .dispatch_controller_action(TuiAction::QueueRemoveSelected, &controller)
+            .unwrap();
+        assert_eq!(state.queue_len(), 2);
+        assert_eq!(controller.track_count(), 2);
+
+        // Removing the active entry while stopped is allowed.
+        state.queue_cursor = ListCursor::at(0);
+        state
+            .dispatch_controller_action(TuiAction::QueueRemoveSelected, &controller)
+            .unwrap();
+        assert_eq!(state.queue_len(), 1);
+
+        // 'c' clears the remaining queue and the empty-state hint renders.
+        state
+            .dispatch_controller_action(TuiAction::QueueClear, &controller)
+            .unwrap();
+        assert!(state.queue.is_empty());
+        assert_eq!(controller.track_count(), 0);
+        let cleared = render_to_string(100, 30, &state);
+        assert!(cleared.contains("Playback queue is empty."));
+    }
+
+    #[test]
+    fn queue_actions_are_noops_when_nothing_is_selected_or_queued() {
+        let mut state = TuiState::new();
+        let controller = PlaybackController::new();
+
+        // No library track and no queue: every queue action is a silent no-op.
+        for action in [
+            TuiAction::QueueAddSelected,
+            TuiAction::QueueRemoveSelected,
+            TuiAction::QueueMoveUp,
+            TuiAction::QueueMoveDown,
+            TuiAction::QueueClear,
+            TuiAction::SelectOrPlay,
+        ] {
+            assert!(
+                state
+                    .dispatch_controller_action(action, &controller)
+                    .is_ok(),
+                "unexpected error for {action:?}"
+            );
+        }
+        assert!(state.queue.is_empty());
+        assert_eq!(state.selected_queue_index(), None);
+
+        // Queue mutations rejected by the controller surface as errors without
+        // corrupting UI state.
+        controller.enqueue("a.flac").unwrap();
+        controller.enqueue("b.flac").unwrap();
+        state.sync_queue(controller.queue_snapshot());
+        controller.set_state_for_test(crate::audio::PlaybackState::Playing);
+        let err = state
+            .dispatch_controller_action(TuiAction::QueueClear, &controller)
+            .unwrap_err();
+        assert!(matches!(err, crate::audio::AudioError::InvalidState(_)));
+        assert_eq!(state.queue_len(), 2);
     }
 
     #[test]

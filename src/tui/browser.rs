@@ -1,5 +1,7 @@
 //! Interactive music library browser state and database query integration.
 
+use std::path::PathBuf;
+
 use crate::library::{
     AlbumRecord, ArtistRecord, FavoriteTrack, LibraryDatabase, LibraryError, PlaybackHistoryEntry,
     TrackRecord,
@@ -14,6 +16,11 @@ pub struct ListCursor {
 }
 
 impl ListCursor {
+    /// Creates a cursor positioned at `index`.
+    pub const fn at(index: usize) -> Self {
+        Self { selected: index }
+    }
+
     /// Returns the currently selected index (clamped to `0` when `len == 0`).
     pub const fn index(self, len: usize) -> usize {
         if len == 0 {
@@ -223,6 +230,22 @@ impl LibraryBrowser {
             .count()
     }
 
+    /// Returns the track path selected in `section`, if that section lists
+    /// individual tracks.
+    pub fn selected_track_path(&self, section: NavSection) -> Option<PathBuf> {
+        let index = self.selected_index(section)?;
+        let path = match section {
+            NavSection::Library => self.tracks.get(index).map(|t| &t.source_path),
+            NavSection::Favorites => self.favorites.get(index).map(|f| &f.track.source_path),
+            NavSection::RecentlyPlayed => self
+                .recently_played
+                .get(index)
+                .map(|entry| &entry.track.source_path),
+            _ => None,
+        }?;
+        Some(PathBuf::from(path))
+    }
+
     fn cursor_mut(&mut self, section: NavSection) -> Option<&mut ListCursor> {
         match section {
             NavSection::Library => Some(&mut self.tracks_cursor),
@@ -335,5 +358,44 @@ mod tests {
         assert_eq!(browser.selected_index(NavSection::Albums), Some(1));
         browser.select_first(NavSection::Albums);
         assert_eq!(browser.selected_index(NavSection::Albums), Some(0));
+    }
+
+    #[test]
+    fn resolves_selected_track_paths_only_for_track_backed_sections() {
+        let db = seed_db();
+        let mut browser = LibraryBrowser::default();
+        browser.load_from_database(&db).unwrap();
+
+        // Library resolves the selected track's file path.
+        assert_eq!(
+            browser.selected_track_path(NavSection::Library),
+            Some(PathBuf::from("/music/one_more_time.flac"))
+        );
+        browser.select_next(NavSection::Library);
+        assert_eq!(
+            browser.selected_track_path(NavSection::Library),
+            Some(PathBuf::from("/music/so_what.flac"))
+        );
+
+        // Favorites and Recently Played resolve through their track records.
+        assert_eq!(
+            browser.selected_track_path(NavSection::Favorites),
+            Some(PathBuf::from("/music/so_what.flac"))
+        );
+        assert!(
+            browser
+                .selected_track_path(NavSection::RecentlyPlayed)
+                .is_some()
+        );
+
+        // Album and artist rows are not individual tracks.
+        assert_eq!(browser.selected_track_path(NavSection::Albums), None);
+        assert_eq!(browser.selected_track_path(NavSection::Artists), None);
+        assert_eq!(browser.selected_track_path(NavSection::Queue), None);
+
+        // Empty sections never yield a path.
+        let empty = LibraryBrowser::default();
+        assert_eq!(empty.selected_track_path(NavSection::Library), None);
+        assert_eq!(empty.selected_track_path(NavSection::Favorites), None);
     }
 }

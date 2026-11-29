@@ -455,6 +455,62 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
                 is_focused,
             );
         }
+        NavSection::Queue => {
+            if state.queue.is_empty() {
+                render_empty_section(
+                    frame,
+                    area,
+                    block,
+                    "Playback queue is empty.",
+                    "Select a track in Library, Favorites, or Recently Played and press 'a' to queue it.",
+                );
+                return;
+            }
+
+            let current = state.queue.current_index;
+            let items: Vec<ListItem> = state
+                .queue
+                .tracks
+                .iter()
+                .enumerate()
+                .map(|(index, path)| {
+                    let is_current = current == Some(index);
+                    let marker = if is_current { "> " } else { "  " };
+                    let name = Path::new(path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                    let suffix = if is_current { "  [playing]" } else { "" };
+
+                    ListItem::new(Line::from(vec![
+                        Span::styled(
+                            format!("{marker}{:>2}. ", index + 1),
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                        Span::styled(
+                            name,
+                            if is_current {
+                                Style::default()
+                                    .fg(Color::Cyan)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(Color::White)
+                            },
+                        ),
+                        Span::styled(suffix, Style::default().fg(Color::Green)),
+                    ]))
+                })
+                .collect();
+
+            render_selectable_list(
+                frame,
+                area,
+                block,
+                items,
+                state.selected_queue_index(),
+                is_focused,
+            );
+        }
         NavSection::Home => {
             let np = state.now_playing();
             let mut lines = vec![
@@ -536,12 +592,20 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
 }
 
 fn main_panel_title(state: &TuiState) -> String {
-    let count = state.library.section_len(state.active_section);
+    let count = if state.active_section == NavSection::Queue {
+        state.queue.len()
+    } else {
+        state.library.section_len(state.active_section)
+    };
     if count > 0 {
-        let pos = state
-            .library
-            .selected_index(state.active_section)
-            .map_or(0, |i| i + 1);
+        let pos = if state.active_section == NavSection::Queue {
+            state.selected_queue_index().map_or(0, |i| i + 1)
+        } else {
+            state
+                .library
+                .selected_index(state.active_section)
+                .map_or(0, |i| i + 1)
+        };
         format!("{} ({pos}/{count})", state.active_section.label())
     } else {
         state.active_section.label().to_string()

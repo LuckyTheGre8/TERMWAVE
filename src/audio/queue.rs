@@ -231,6 +231,173 @@ impl TrackQueue {
             .filter_map(|&idx| self.tracks.get(idx).cloned())
             .collect()
     }
+
+    /// Returns `true` if `path` is already present in the queue.
+    pub fn contains(&self, path: impl AsRef<Path>) -> bool {
+        let path = path.as_ref();
+        self.tracks.iter().any(|track| track == path)
+    }
+
+    /// Appends `path` to the end of the queue and returns its 0-based index.
+    ///
+    /// If the queue was empty, the appended track also becomes the active track.
+    pub fn push_back(&mut self, path: impl Into<PathBuf>) -> usize {
+        self.tracks.push(path.into());
+        let index = self.tracks.len() - 1;
+
+        if self.current_index.is_none() {
+            self.current_index = Some(index);
+            push_bounded(&mut self.played_history, index);
+        }
+
+        index
+    }
+
+    /// Inserts `path` at `index`, shifting later tracks down, and returns the
+    /// position it was inserted at.
+    ///
+    /// `index` is clamped to the queue length, so inserting at or past the end
+    /// appends. Inserting at or before the active track shifts the active index
+    /// so the currently playing track is preserved.
+    pub fn insert(&mut self, index: usize, path: impl Into<PathBuf>) -> usize {
+        let index = index.min(self.tracks.len());
+        self.tracks.insert(index, path.into());
+
+        if let Some(current) = self.current_index.as_mut()
+            && index <= *current
+        {
+            *current += 1;
+        }
+        shift_indices_from(&mut self.back_stack, index);
+        shift_indices_from(&mut self.played_history, index);
+
+        index
+    }
+
+    /// Removes and returns the track at `index`, or `None` if out of bounds.
+    ///
+    /// Removing a track before the active track shifts the active index down.
+    /// Removing the active track keeps the index in place, so the following
+    /// track (or the new last track) becomes active.
+    pub fn remove(&mut self, index: usize) -> Option<PathBuf> {
+        if index >= self.tracks.len() {
+            return None;
+        }
+
+        let removed = self.tracks.remove(index);
+
+        remove_index(&mut self.back_stack, index);
+        remove_index(&mut self.played_history, index);
+
+        if let Some(current) = self.current_index {
+            if index < current {
+                self.current_index = Some(current - 1);
+            } else if index == current {
+                self.current_index = if self.tracks.is_empty() {
+                    None
+                } else {
+                    Some(index.min(self.tracks.len() - 1))
+                };
+            }
+        }
+
+        Some(removed)
+    }
+
+    /// Moves the track at `from` to position `to`, preserving the active track.
+    ///
+    /// Returns [`AudioError::InvalidState`] if either index is out of bounds.
+    pub fn move_track(&mut self, from: usize, to: usize) -> Result<(), AudioError> {
+        if from >= self.tracks.len() || to >= self.tracks.len() {
+            return Err(AudioError::InvalidState(format!(
+                "cannot reorder queue positions {from} -> {to} (queue length: {})",
+                self.tracks.len()
+            )));
+        }
+        if from == to {
+            return Ok(());
+        }
+
+        let track = self.tracks.remove(from);
+        self.tracks.insert(to, track);
+
+        let remap = |index: usize| remap_index(index, from, to);
+        if let Some(current) = self.current_index {
+            self.current_index = Some(remap(current));
+        }
+        for index in self.back_stack.iter_mut() {
+            *index = remap(*index);
+        }
+        for index in self.played_history.iter_mut() {
+            *index = remap(*index);
+        }
+
+        Ok(())
+    }
+
+    /// Removes every track, clearing the cursor and navigation histories.
+    pub fn clear(&mut self) {
+        self.tracks.clear();
+        self.current_index = None;
+        self.back_stack.clear();
+        self.played_history.clear();
+    }
+
+    /// Points the active track at `index`, recording the previous track in the
+    /// back-navigation stack.
+    ///
+    /// Returns [`AudioError::InvalidState`] if the queue is empty or `index` is
+    /// out of bounds.
+    pub fn set_current_index(&mut self, index: usize) -> Result<(), AudioError> {
+        if index >= self.tracks.len() {
+            return Err(AudioError::InvalidState(format!(
+                "queue position {index} is out of bounds (queue length: {})",
+                self.tracks.len()
+            )));
+        }
+
+        if let Some(previous) = self.current_index
+            && previous != index
+        {
+            push_bounded(&mut self.back_stack, previous);
+        }
+        self.current_index = Some(index);
+        push_bounded(&mut self.played_history, index);
+
+        Ok(())
+    }
+}
+
+/// Shifts every stored index at or after `from` up by one position.
+fn shift_indices_from(deque: &mut VecDeque<usize>, from: usize) {
+    for index in deque.iter_mut() {
+        if *index >= from {
+            *index += 1;
+        }
+    }
+}
+
+/// Drops `removed` from a history deque and shifts later indices down.
+fn remove_index(deque: &mut VecDeque<usize>, removed: usize) {
+    deque.retain(|&index| index != removed);
+    for index in deque.iter_mut() {
+        if *index > removed {
+            *index -= 1;
+        }
+    }
+}
+
+/// Maps a pre-reorder index onto its post-reorder position.
+fn remap_index(index: usize, from: usize, to: usize) -> usize {
+    if index == from {
+        to
+    } else if from < to && index > from && index <= to {
+        index - 1
+    } else if to < from && index >= to && index < from {
+        index + 1
+    } else {
+        index
+    }
 }
 
 fn push_bounded(deque: &mut VecDeque<usize>, index: usize) {
@@ -380,5 +547,165 @@ mod tests {
         assert_eq!(queue.peek_next_index(), None);
         assert_eq!(queue.peek_previous(), Some(Path::new("track2.flac")));
         assert!(queue.remaining_tracks().is_empty());
+    }
+
+    #[test]
+    fn appends_and_inserts_tracks_while_preserving_the_active_track() {
+        let mut queue = TrackQueue::new(Vec::new());
+        assert_eq!(queue.push_back(PathBuf::from("a.flac")), 0);
+        assert_eq!(queue.current_index(), Some(0));
+        assert_eq!(queue.push_back(PathBuf::from("b.flac")), 1);
+        assert_eq!(queue.current_index(), Some(0));
+        assert!(queue.contains("a.flac"));
+        assert!(!queue.contains("missing.flac"));
+
+        // Inserting before the active track shifts the cursor so "a" stays active.
+        assert_eq!(queue.insert(0, PathBuf::from("intro.flac")), 0);
+        assert_eq!(
+            queue.tracks(),
+            [
+                PathBuf::from("intro.flac"),
+                PathBuf::from("a.flac"),
+                PathBuf::from("b.flac")
+            ]
+        );
+        assert_eq!(queue.current_index(), Some(1));
+        assert_eq!(queue.current_track(), Some(Path::new("a.flac")));
+
+        // Inserting past the end clamps and appends.
+        assert_eq!(queue.insert(99, PathBuf::from("outro.flac")), 3);
+        assert_eq!(queue.len(), 4);
+        assert_eq!(queue.current_index(), Some(1));
+    }
+
+    #[test]
+    fn removes_tracks_and_adjusts_active_index_and_history() {
+        let mut queue = TrackQueue::new(sample_tracks());
+        queue.advance_next().unwrap();
+        queue.advance_next().unwrap();
+        assert_eq!(queue.current_index(), Some(2));
+
+        // Removing a track before the active one shifts the cursor down.
+        assert_eq!(queue.remove(0), Some(PathBuf::from("track1.flac")));
+        assert_eq!(queue.current_index(), Some(1));
+        assert_eq!(queue.current_track(), Some(Path::new("track3.flac")));
+        assert_eq!(
+            queue.tracks(),
+            [PathBuf::from("track2.flac"), PathBuf::from("track3.flac")]
+        );
+
+        // Out-of-bounds removal is a no-op.
+        assert_eq!(queue.remove(9), None);
+        assert_eq!(queue.len(), 2);
+
+        // Removing the active track keeps the index and activates the follower.
+        assert_eq!(queue.remove(1), Some(PathBuf::from("track3.flac")));
+        assert_eq!(queue.current_index(), Some(0));
+        assert_eq!(queue.current_track(), Some(Path::new("track2.flac")));
+
+        // Removing the final track empties the cursor.
+        assert_eq!(queue.remove(0), Some(PathBuf::from("track2.flac")));
+        assert!(queue.is_empty());
+        assert_eq!(queue.current_index(), None);
+        assert_eq!(queue.current_track(), None);
+        assert_eq!(queue.back_indices(), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn reorders_tracks_and_keeps_active_track_and_history_consistent() {
+        let mut queue = TrackQueue::new(sample_tracks());
+        assert_eq!(queue.current_index(), Some(0));
+
+        // Move the active track to the end: cursor follows it.
+        queue.move_track(0, 2).unwrap();
+        assert_eq!(
+            queue.tracks(),
+            [
+                PathBuf::from("track2.flac"),
+                PathBuf::from("track3.flac"),
+                PathBuf::from("track1.flac")
+            ]
+        );
+        assert_eq!(queue.current_index(), Some(2));
+        assert_eq!(queue.current_track(), Some(Path::new("track1.flac")));
+
+        // Move a different track in front of the active one: cursor shifts up.
+        queue.move_track(0, 2).unwrap();
+        assert_eq!(
+            queue.tracks(),
+            [
+                PathBuf::from("track3.flac"),
+                PathBuf::from("track1.flac"),
+                PathBuf::from("track2.flac")
+            ]
+        );
+        assert_eq!(queue.current_index(), Some(1));
+        assert_eq!(queue.current_track(), Some(Path::new("track1.flac")));
+
+        // No-op moves and out-of-bounds moves.
+        queue.move_track(1, 1).unwrap();
+        assert!(matches!(
+            queue.move_track(0, 7),
+            Err(AudioError::InvalidState(_))
+        ));
+        assert_eq!(queue.current_track(), Some(Path::new("track1.flac")));
+    }
+
+    #[test]
+    fn clears_queue_and_jumps_to_explicit_positions() {
+        let mut queue = TrackQueue::new(sample_tracks());
+
+        queue.set_current_index(2).unwrap();
+        assert_eq!(queue.current_index(), Some(2));
+        assert_eq!(queue.back_indices(), vec![0]);
+        assert!(matches!(
+            queue.set_current_index(5),
+            Err(AudioError::InvalidState(_))
+        ));
+
+        // Jumping back records the track we left.
+        queue.set_current_index(1).unwrap();
+        assert_eq!(queue.back_indices(), vec![0, 2]);
+        assert_eq!(queue.current_track(), Some(Path::new("track2.flac")));
+
+        queue.clear();
+        assert!(queue.is_empty());
+        assert_eq!(queue.current_index(), None);
+        assert!(queue.remaining_tracks().is_empty());
+        assert!(matches!(
+            queue.set_current_index(0),
+            Err(AudioError::InvalidState(_))
+        ));
+    }
+
+    #[test]
+    fn queue_mutations_keep_remaining_tracks_aligned_with_the_cursor() {
+        let mut queue = TrackQueue::new([
+            PathBuf::from("a.flac"),
+            PathBuf::from("b.flac"),
+            PathBuf::from("c.flac"),
+            PathBuf::from("d.flac"),
+        ]);
+        queue.advance_next().unwrap();
+        assert_eq!(queue.current_track(), Some(Path::new("b.flac")));
+        assert_eq!(
+            queue.remaining_tracks(),
+            &[PathBuf::from("c.flac"), PathBuf::from("d.flac")]
+        );
+
+        // Reordering upcoming tracks keeps the active track and lookahead coherent.
+        queue.move_track(3, 2).unwrap();
+        assert_eq!(queue.current_index(), Some(1));
+        assert_eq!(queue.current_track(), Some(Path::new("b.flac")));
+        assert_eq!(
+            queue.remaining_tracks(),
+            &[PathBuf::from("d.flac"), PathBuf::from("c.flac")]
+        );
+        assert_eq!(queue.peek_next(), Some(Path::new("d.flac")));
+
+        // Dropping an upcoming track updates the lookahead immediately.
+        assert_eq!(queue.remove(2), Some(PathBuf::from("d.flac")));
+        assert_eq!(queue.remaining_tracks(), &[PathBuf::from("c.flac")]);
+        assert_eq!(queue.current_track(), Some(Path::new("b.flac")));
     }
 }

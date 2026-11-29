@@ -68,6 +68,53 @@ pub struct PlaybackSnapshot {
     pub last_error: Option<String>,
 }
 
+/// Point-in-time view of the playback queue for UI presentation.
+///
+/// Paths only: the queue intentionally carries no decoded metadata so a snapshot
+/// stays cheap to clone on every UI tick.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueueSnapshot {
+    /// Tracks in queue order.
+    pub tracks: Vec<PathBuf>,
+    /// 0-based index of the active track, if any.
+    pub current_index: Option<usize>,
+}
+
+impl QueueSnapshot {
+    /// Returns the number of tracks in the queue.
+    pub fn len(&self) -> usize {
+        self.tracks.len()
+    }
+
+    /// Returns `true` if the queue holds no tracks.
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+    }
+
+    /// Returns the active track path, if any.
+    pub fn current_track(&self) -> Option<&Path> {
+        self.current_index
+            .and_then(|index| self.tracks.get(index))
+            .map(PathBuf::as_path)
+    }
+
+    /// Returns the tracks following the active track.
+    pub fn upcoming(&self) -> &[PathBuf] {
+        match self.current_index {
+            Some(index) if index + 1 < self.tracks.len() => &self.tracks[index + 1..],
+            _ => &[],
+        }
+    }
+
+    /// Returns the tracks preceding the active track.
+    pub fn preceding(&self) -> &[PathBuf] {
+        match self.current_index {
+            Some(index) => &self.tracks[..index.min(self.tracks.len())],
+            None => &[],
+        }
+    }
+}
+
 /// A preloaded track containing validated file metadata, open decoder, and stream properties.
 pub struct PreloadedTrack {
     /// Validated local audio file information.
@@ -389,6 +436,47 @@ impl ControllerInner {
             TrackNavigationDirection::Previous => queue.step_previous()?.to_path_buf(),
         };
 
+        self.begin_track_switch()?;
+        Ok(target)
+    }
+
+    /// Jumps to an explicit queue position, reusing the same switch preparation
+    /// as sequential navigation.
+    fn apply_queue_jump(&mut self, index: usize) -> Result<PathBuf, AudioError> {
+        if !matches!(
+            self.state,
+            PlaybackState::Loading
+                | PlaybackState::Playing
+                | PlaybackState::Paused
+                | PlaybackState::Seeking
+        ) {
+            return Err(AudioError::InvalidState(format!(
+                "cannot jump within the queue while in state {}",
+                self.state
+            )));
+        }
+
+        let queue = self.queue.as_mut().ok_or_else(|| {
+            AudioError::InvalidState(
+                "cannot jump within the queue: no playback queue attached".to_string(),
+            )
+        })?;
+
+        queue.set_current_index(index)?;
+        let target = queue
+            .current_track()
+            .map(Path::to_path_buf)
+            .ok_or_else(|| {
+                AudioError::InvalidState(format!("queue position {index} holds no track"))
+            })?;
+
+        self.begin_track_switch()?;
+        Ok(target)
+    }
+
+    /// Resets per-track playback state and requests the audio worker to load the
+    /// queue's current track.
+    fn begin_track_switch(&mut self) -> Result<(), AudioError> {
         let _ = self.pause_active_timer();
         self.accumulated_elapsed = Duration::ZERO;
         self.track_info = None;
@@ -410,7 +498,7 @@ impl ControllerInner {
             self.state.transition_to(PlaybackState::Loading)?;
         }
         self.track_switch_requested = true;
-        Ok(target)
+        Ok(())
     }
 
     fn apply_seek(&mut self, target: Duration) -> Result<Duration, AudioError> {
@@ -817,6 +905,139 @@ impl PlaybackController {
             .queue
             .as_ref()
             .map_or_else(Vec::new, TrackQueue::back_history)
+    }
+
+    /// Captures a point-in-time view of the playback queue for UI presentation.
+    pub fn queue_snapshot(&self) -> QueueSnapshot {
+        let inner = self.lock_inner();
+        inner
+            .queue
+            .as_ref()
+            .map_or_else(QueueSnapshot::default, |queue| QueueSnapshot {
+                tracks: queue.tracks().to_vec(),
+                current_index: queue.current_index(),
+            })
+    }
+
+    /// Appends `path` to the playback queue and returns its 0-based position.
+    ///
+    /// Creates a new queue if none is attached yet, which is how an empty player
+    /// builds a queue before playback starts.
+    pub fn enqueue(&self, path: impl Into<PathBuf>) -> Result<usize, AudioError> {
+        let mut inner = self.lock_inner();
+        let index = match inner.queue.as_mut() {
+            Some(queue) => queue.push_back(path),
+            None => {
+                let queue = TrackQueue::new([path.into()]);
+                let index = queue.current_index().unwrap_or(0);
+                inner.queue = Some(queue);
+                index
+            }
+        };
+
+        // A stale preload would resurrect the previous "next" track.
+        inner.preloaded_next = None;
+        self.commit_and_notify(inner);
+        Ok(index)
+    }
+
+    /// Removes the queue entry at `index` and returns its path.
+    ///
+    /// Removing the actively playing track is rejected while playback is in
+    /// progress so the audio worker never loses the track it is decoding.
+    pub fn remove_from_queue(&self, index: usize) -> Result<PathBuf, AudioError> {
+        let mut inner = self.lock_inner();
+        let (is_active, len) = match inner.queue.as_ref() {
+            Some(queue) => (queue.current_index() == Some(index), queue.len()),
+            None => {
+                return Err(AudioError::InvalidState(
+                    "cannot remove a queue entry: no playback queue attached".to_string(),
+                ));
+            }
+        };
+        if index >= len {
+            return Err(AudioError::InvalidState(format!(
+                "queue position {index} is out of bounds (queue length: {len})"
+            )));
+        }
+        if is_active && inner.state != PlaybackState::Stopped {
+            return Err(AudioError::InvalidState(
+                "cannot remove the active track while playback is in progress".to_string(),
+            ));
+        }
+
+        let removed = inner
+            .queue
+            .as_mut()
+            .and_then(|queue| queue.remove(index))
+            .ok_or_else(|| {
+                AudioError::InvalidState(format!("queue position {index} could not be removed"))
+            })?;
+
+        inner.preloaded_next = None;
+        self.commit_and_notify(inner);
+        Ok(removed)
+    }
+
+    /// Moves the queue entry at `from` to position `to`.
+    ///
+    /// The active track keeps playing: only its queue position changes. Reordering
+    /// is rejected while a track switch is loading so the worker cannot observe a
+    /// half-updated queue.
+    pub fn move_in_queue(&self, from: usize, to: usize) -> Result<(), AudioError> {
+        let mut inner = self.lock_inner();
+        if inner.state == PlaybackState::Loading {
+            return Err(AudioError::InvalidState(
+                "cannot reorder the queue while a track is loading".to_string(),
+            ));
+        }
+        let queue = inner.queue.as_mut().ok_or_else(|| {
+            AudioError::InvalidState(
+                "cannot reorder the queue: no playback queue attached".to_string(),
+            )
+        })?;
+
+        queue.move_track(from, to)?;
+        inner.preloaded_next = None;
+        self.commit_and_notify(inner);
+        Ok(())
+    }
+
+    /// Removes every track from the playback queue.
+    ///
+    /// Only permitted while [`PlaybackState::Stopped`]; stopping playback first
+    /// keeps the audio worker from being left without a queue.
+    pub fn clear_queue(&self) -> Result<(), AudioError> {
+        let mut inner = self.lock_inner();
+        if inner.state != PlaybackState::Stopped {
+            return Err(AudioError::InvalidState(format!(
+                "cannot clear the queue while in state {}",
+                inner.state
+            )));
+        }
+        if inner.queue.take().is_none() {
+            return Err(AudioError::InvalidState(
+                "cannot clear the queue: no playback queue attached".to_string(),
+            ));
+        }
+
+        inner.preloaded_next = None;
+        inner.track_info = None;
+        inner.accumulated_elapsed = Duration::ZERO;
+        inner.last_stopped_elapsed = Duration::ZERO;
+        self.commit_and_notify(inner);
+        Ok(())
+    }
+
+    /// Jumps directly to the queue entry at `index`, switching playback to it.
+    ///
+    /// Returns the newly selected track path. Mirrors [`Self::next_track`] state
+    /// requirements and rejects out-of-bounds positions.
+    pub fn jump_to_queue_index(&self, index: usize) -> Result<PathBuf, AudioError> {
+        let mut inner = self.lock_inner();
+        let path = inner.apply_queue_jump(index)?;
+        self.commit_and_notify(inner);
+        Ok(path)
     }
 
     /// Returns the configured volume level (`0.0..=1.0`), independent of mute status.
@@ -2508,6 +2729,156 @@ mod tests {
             ]
         );
         assert!(controller.back_history().is_empty());
+    }
+
+    #[test]
+    fn controller_enqueues_removes_reorders_and_clears_the_queue() {
+        let controller = PlaybackController::new();
+
+        // Enqueueing onto an empty controller creates a queue and selects the track.
+        assert_eq!(controller.enqueue("a.flac").unwrap(), 0);
+        assert_eq!(controller.track_count(), 1);
+        assert_eq!(controller.current_track(), Some(PathBuf::from("a.flac")));
+        assert_eq!(controller.enqueue("b.flac").unwrap(), 1);
+        assert_eq!(controller.enqueue("c.flac").unwrap(), 2);
+        assert_eq!(controller.track_count(), 3);
+        assert_eq!(
+            controller.queue_snapshot(),
+            QueueSnapshot {
+                tracks: vec![
+                    PathBuf::from("a.flac"),
+                    PathBuf::from("b.flac"),
+                    PathBuf::from("c.flac"),
+                ],
+                current_index: Some(0),
+            }
+        );
+        assert_eq!(
+            controller.queue_snapshot().upcoming(),
+            &[PathBuf::from("b.flac"), PathBuf::from("c.flac")]
+        );
+        assert!(controller.queue_snapshot().preceding().is_empty());
+
+        // Reordering while stopped is allowed and preserves the active track.
+        controller.move_in_queue(0, 2).unwrap();
+        assert_eq!(controller.current_track(), Some(PathBuf::from("a.flac")));
+        assert_eq!(controller.current_track_index(), Some(2));
+
+        // Removing an inactive entry is allowed while stopped.
+        assert_eq!(
+            controller.remove_from_queue(0).unwrap(),
+            PathBuf::from("b.flac")
+        );
+        assert_eq!(controller.track_count(), 2);
+        assert_eq!(controller.current_track(), Some(PathBuf::from("a.flac")));
+
+        // Out-of-bounds and empty-queue removals are rejected.
+        assert!(matches!(
+            controller.remove_from_queue(9),
+            Err(AudioError::InvalidState(_))
+        ));
+        assert!(matches!(
+            controller.move_in_queue(0, 9),
+            Err(AudioError::InvalidState(_))
+        ));
+
+        // Clearing is only legal while stopped, and drops the queue entirely.
+        controller.clear_queue().unwrap();
+        assert_eq!(controller.track_count(), 0);
+        assert_eq!(controller.queue_snapshot(), QueueSnapshot::default());
+        assert_eq!(controller.current_track(), None);
+        assert!(matches!(
+            controller.clear_queue(),
+            Err(AudioError::InvalidState(_))
+        ));
+    }
+
+    #[test]
+    fn controller_guards_active_track_removal_and_queue_clear_during_playback() {
+        let controller = PlaybackController::new();
+        let queue = TrackQueue::new(vec![
+            PathBuf::from("a.flac"),
+            PathBuf::from("b.flac"),
+            PathBuf::from("c.flac"),
+        ]);
+        controller.begin_loading_with_queue(queue).unwrap();
+        controller.set_state_for_test(PlaybackState::Playing);
+
+        // The active track cannot be dropped mid-playback.
+        assert!(matches!(
+            controller.remove_from_queue(0),
+            Err(AudioError::InvalidState(_))
+        ));
+        assert_eq!(controller.track_count(), 3);
+        assert_eq!(controller.current_track(), Some(PathBuf::from("a.flac")));
+
+        // Inactive entries can still be dropped, and enqueueing stays available.
+        assert_eq!(
+            controller.remove_from_queue(2).unwrap(),
+            PathBuf::from("c.flac")
+        );
+        assert_eq!(controller.enqueue("d.flac").unwrap(), 2);
+        assert_eq!(controller.track_count(), 3);
+
+        // Clearing requires stopping first.
+        assert!(matches!(
+            controller.clear_queue(),
+            Err(AudioError::InvalidState(_))
+        ));
+        assert_eq!(controller.state(), PlaybackState::Playing);
+        assert_eq!(controller.track_count(), 3);
+
+        controller.set_state_for_test(PlaybackState::Stopped);
+        controller.clear_queue().unwrap();
+        assert_eq!(controller.track_count(), 0);
+    }
+
+    #[test]
+    fn controller_jumps_to_explicit_queue_positions_and_rejects_invalid_targets() {
+        let controller = PlaybackController::new();
+        assert!(matches!(
+            controller.jump_to_queue_index(0),
+            Err(AudioError::InvalidState(_))
+        ));
+
+        let queue = TrackQueue::new(vec![
+            PathBuf::from("a.flac"),
+            PathBuf::from("b.flac"),
+            PathBuf::from("c.flac"),
+        ]);
+        controller.begin_loading_with_queue(queue).unwrap();
+        controller.set_state_for_test(PlaybackState::Playing);
+
+        assert_eq!(
+            controller.jump_to_queue_index(2).unwrap(),
+            PathBuf::from("c.flac")
+        );
+        assert_eq!(controller.state(), PlaybackState::Loading);
+        assert_eq!(controller.current_track_index(), Some(2));
+        assert_eq!(controller.position(), Duration::ZERO);
+
+        // Jumping back records the departed tracks for previous-track navigation.
+        controller.set_state_for_test(PlaybackState::Paused);
+        assert_eq!(
+            controller.jump_to_queue_index(0).unwrap(),
+            PathBuf::from("a.flac")
+        );
+        assert_eq!(
+            controller.back_history(),
+            vec![PathBuf::from("a.flac"), PathBuf::from("c.flac")]
+        );
+
+        assert!(matches!(
+            controller.jump_to_queue_index(7),
+            Err(AudioError::InvalidState(_))
+        ));
+        assert_eq!(controller.current_track_index(), Some(0));
+
+        // Reordering is rejected mid-load so the worker never sees a half-updated queue.
+        assert!(matches!(
+            controller.move_in_queue(0, 1),
+            Err(AudioError::InvalidState(_))
+        ));
     }
 
     #[test]

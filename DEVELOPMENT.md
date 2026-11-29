@@ -1,8 +1,8 @@
 # Termwave Development Log & Feature Inventory
 
-**Last Updated:** 2026-11-28  
-**Current Roadmap Position:** Phase 29 / 57 (Stage 4 — Terminal User Interface)  
-**Latest Commit:** `f6e8439` (`feat: add playback progress visualization`)
+**Last Updated:** 2026-11-29  
+**Current Roadmap Position:** Phase 30 / 57 (Stage 4 — Terminal User Interface)  
+**Latest Commit:** Phase 30 (`feat: add interactive playback queue`)
 
 ---
 
@@ -14,12 +14,12 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 - **Milestone 1 — Working Local FLAC Player** (Stage 1, Phases 01–08): Complete
 - **Milestone 2 — Functional Audio Engine** (Stage 2, Phases 09–15): Complete
 - **Milestone 3 — Persistent Music Library** (Stage 3, Phases 16–23): Complete
-- **Milestone 4 — Full Interactive Terminal Music Player** (Stage 4, Phases 24–33): In Progress (Phases 24–29 complete)
+- **Milestone 4 — Full Interactive Terminal Music Player** (Stage 4, Phases 24–33): In Progress (Phases 24–30 complete)
 
 ### Verification Baseline
 - `cargo fmt --check`: Passing
 - `cargo clippy --all-targets -- -D warnings`: 0 warnings
-- `cargo test`: **143 tests passing** (108 unit tests, 11 `flac_decoding` integration tests, 24 `playback_pipeline` integration tests)
+- `cargo test`: **155 tests passing** (120 unit tests, 11 `flac_decoding` integration tests, 24 `playback_pipeline` integration tests)
 - `cargo doc --no-deps`: Clean
 - `cargo build` & `cargo build --release`: Clean
 
@@ -75,6 +75,7 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 | **27** | Now-playing interface | `e3d7db5` `feat: add now playing interface` | Added `src/tui/now_playing.rs` (`NowPlayingInfo`) displaying live track, artist, album, playback state badge, volume, and source-vs-output audio properties with missing-metadata fallbacks. |
 | **28** | Keyboard controls | `002143a` `feat: implement keyboard controls` | Added `src/tui/keymap.rs` (`resolve_key_action`, `dispatch_playback_action`, `DOCUMENTED_SHORTCUTS`) with conflict-free global & focus-scoped shortcuts, Shuffle/Repeat toggles, and the `?` Help overlay. |
 | **29** | Playback progress | `f6e8439` `feat: add playback progress visualization` | Added Ratatui `LineGauge` progress bar with elapsed/total duration (`MM:SS` / `HH:MM:SS`), `0`–`9` percentage seeking + `seek_target_from_column`, and sub-second redraw throttling. |
+| **30** | Playback queue | `feat: add interactive playback queue` | Added `QueueSnapshot` synchronization on `PlaybackController`/`TrackQueue`, interactive `Queue` section display (active + upcoming tracks), and TUI actions to add (`a`), remove (`d`/`Del`), reorder (`K`/`J`), clear (`c`), and jump (`Enter`). |
 
 ---
 

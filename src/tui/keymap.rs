@@ -104,6 +104,16 @@ pub enum TuiAction {
     OpenLibrary,
     /// Toggle favorite status for the selected or active track (`f`).
     ToggleFavorite,
+    /// Append the selected library track to the playback queue (`a`).
+    QueueAddSelected,
+    /// Remove the selected entry from the playback queue (`d` / `Delete`).
+    QueueRemoveSelected,
+    /// Move the selected queue entry one position earlier (`K`).
+    QueueMoveUp,
+    /// Move the selected queue entry one position later (`J`).
+    QueueMoveDown,
+    /// Remove every entry from the playback queue (`c`).
+    QueueClear,
     /// Key had no bound action in the current context.
     Noop,
 }
@@ -155,6 +165,26 @@ pub const DOCUMENTED_SHORTCUTS: &[ShortcutDoc] = &[
         key: "f",
         scope: "Global",
         description: "Toggle Favorite",
+    },
+    ShortcutDoc {
+        key: "a",
+        scope: "Global",
+        description: "Add selected track to queue",
+    },
+    ShortcutDoc {
+        key: "d / Del",
+        scope: "Queue",
+        description: "Remove selected queue item",
+    },
+    ShortcutDoc {
+        key: "J / K",
+        scope: "Queue",
+        description: "Move queue item down / up",
+    },
+    ShortcutDoc {
+        key: "c",
+        scope: "Queue",
+        description: "Clear queue (when stopped)",
     },
     ShortcutDoc {
         key: "Tab",
@@ -256,6 +286,13 @@ pub fn resolve_key_action(
         KeyCode::Char('r') | KeyCode::Char('R') => return TuiAction::CycleRepeat,
         KeyCode::Char('/') => return TuiAction::OpenSearch,
         KeyCode::Char('f') | KeyCode::Char('F') => return TuiAction::ToggleFavorite,
+        KeyCode::Char('a') | KeyCode::Char('A') => return TuiAction::QueueAddSelected,
+        KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete => {
+            return TuiAction::QueueRemoveSelected;
+        }
+        KeyCode::Char('J') => return TuiAction::QueueMoveDown,
+        KeyCode::Char('K') => return TuiAction::QueueMoveUp,
+        KeyCode::Char('c') | KeyCode::Char('C') => return TuiAction::QueueClear,
         KeyCode::Char('l') | KeyCode::Char('L') if focus != FocusRegion::Sidebar => {
             return TuiAction::OpenLibrary;
         }
@@ -276,6 +313,13 @@ pub fn resolve_key_action(
             KeyCode::Enter => TuiAction::SelectOrPlay,
             KeyCode::Up | KeyCode::Char('k') => TuiAction::ListUp,
             KeyCode::Down | KeyCode::Char('j') => TuiAction::ListDown,
+            KeyCode::Char('K') => TuiAction::QueueMoveUp,
+            KeyCode::Char('J') => TuiAction::QueueMoveDown,
+            KeyCode::Char('a') | KeyCode::Char('A') => TuiAction::QueueAddSelected,
+            KeyCode::Char('d') | KeyCode::Char('D') | KeyCode::Delete | KeyCode::Backspace => {
+                TuiAction::QueueRemoveSelected
+            }
+            KeyCode::Char('c') | KeyCode::Char('C') => TuiAction::QueueClear,
             KeyCode::PageUp => TuiAction::ListPageUp,
             KeyCode::PageDown => TuiAction::ListPageDown,
             KeyCode::Home | KeyCode::Char('g') => TuiAction::ListFirst,
@@ -426,6 +470,100 @@ mod tests {
             ),
             TuiAction::Quit
         );
+    }
+
+    #[test]
+    fn resolves_queue_shortcuts_without_colliding_with_library_navigation() {
+        // Lowercase j/k remain list navigation; uppercase J/K reorder the queue.
+        assert_eq!(
+            resolve_key_action(
+                press(KeyCode::Char('j')),
+                FocusRegion::MainContent,
+                false,
+                false
+            ),
+            TuiAction::ListDown
+        );
+        assert_eq!(
+            resolve_key_action(
+                press(KeyCode::Char('k')),
+                FocusRegion::MainContent,
+                false,
+                false
+            ),
+            TuiAction::ListUp
+        );
+        assert_eq!(
+            resolve_key_action(
+                press(KeyCode::Char('J')),
+                FocusRegion::MainContent,
+                false,
+                false
+            ),
+            TuiAction::QueueMoveDown
+        );
+        assert_eq!(
+            resolve_key_action(
+                press(KeyCode::Char('K')),
+                FocusRegion::MainContent,
+                false,
+                false
+            ),
+            TuiAction::QueueMoveUp
+        );
+
+        // Queue add/remove/clear resolve globally from any focus region.
+        for focus in [
+            FocusRegion::Sidebar,
+            FocusRegion::MainContent,
+            FocusRegion::PlaybackBar,
+        ] {
+            assert_eq!(
+                resolve_key_action(press(KeyCode::Char('a')), focus, false, false),
+                TuiAction::QueueAddSelected
+            );
+            assert_eq!(
+                resolve_key_action(press(KeyCode::Char('d')), focus, false, false),
+                TuiAction::QueueRemoveSelected
+            );
+            assert_eq!(
+                resolve_key_action(press(KeyCode::Delete), focus, false, false),
+                TuiAction::QueueRemoveSelected
+            );
+            assert_eq!(
+                resolve_key_action(press(KeyCode::Char('c')), focus, false, false),
+                TuiAction::QueueClear
+            );
+        }
+
+        // Ctrl+C still quits rather than clearing the queue, and text input
+        // suppresses the letter shortcuts.
+        assert_eq!(
+            resolve_key_action(
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                FocusRegion::MainContent,
+                false,
+                false
+            ),
+            TuiAction::Quit
+        );
+        assert_eq!(
+            resolve_key_action(
+                press(KeyCode::Char('a')),
+                FocusRegion::MainContent,
+                false,
+                true
+            ),
+            TuiAction::Noop
+        );
+
+        // Every new queue shortcut is documented in the help overlay.
+        for key in ["a", "d / Del", "J / K", "c"] {
+            assert!(
+                DOCUMENTED_SHORTCUTS.iter().any(|doc| doc.key == key),
+                "missing help entry for '{key}'"
+            );
+        }
     }
 
     #[test]
