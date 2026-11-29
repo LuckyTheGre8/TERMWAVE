@@ -12,7 +12,10 @@ pub mod library;
 pub mod metadata;
 pub mod tui;
 
-pub use audio::{ReplayGainConfig, ReplayGainMode, ReplayGainResult};
+pub use audio::{
+    EQ_BAND_COUNT, EQ_BAND_FREQUENCIES_HZ, EQ_BAND_LABELS, EqualizerConfig, EqualizerPreset,
+    EqualizerProcessor, ReplayGainConfig, ReplayGainMode, ReplayGainResult,
+};
 pub use config::{
     AppConfig, ColorSpec, ConfigError, KeybindingsConfig, PlaybackConfig, ThemeConfig, ThemePreset,
     parse_color_spec,

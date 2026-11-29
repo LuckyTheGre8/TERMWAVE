@@ -6,6 +6,7 @@
 //! terminal rendering and blocking library operations.
 
 pub mod decoder;
+pub mod equalizer;
 pub mod output;
 pub mod playback;
 pub mod queue;
@@ -20,6 +21,10 @@ use thiserror::Error;
 pub use decoder::{
     AudioStreamInfo, DEFAULT_SEEK_STEP, FlacDecoder, SeekCapabilities, estimate_bitrate_kbps,
     format_channel_configuration, format_file_size, format_sample_rate_khz,
+};
+pub use equalizer::{
+    EQ_BAND_COUNT, EQ_BAND_FREQUENCIES_HZ, EQ_BAND_LABELS, EqualizerConfig, EqualizerPreset,
+    EqualizerProcessor, MAX_EQ_GAIN_DB, MIN_EQ_GAIN_DB, validate_band_gain_db,
 };
 pub use output::{AudioOutput, OutputDeviceInfo, detect_default_output_device};
 pub use playback::{

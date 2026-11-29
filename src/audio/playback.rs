@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::num::{NonZeroU16, NonZeroU32};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -16,9 +16,10 @@ use std::time::{Duration, Instant};
 use rodio::{ChannelCount, Player, SampleRate, Source};
 
 use super::{
-    AudioError, AudioOutput, AudioStreamInfo, DEFAULT_VOLUME_STEP, FlacDecoder, OutputDeviceInfo,
-    PlaybackState, ReplayGainConfig, ReplayGainResult, SeekCapabilities, TrackQueue,
-    ValidatedAudioFile, VolumeState, compute_replay_gain, prevent_clipping, validate_audio_file,
+    AudioError, AudioOutput, AudioStreamInfo, DEFAULT_VOLUME_STEP, EqualizerConfig,
+    EqualizerPreset, EqualizerProcessor, FlacDecoder, OutputDeviceInfo, PlaybackState,
+    ReplayGainConfig, ReplayGainResult, SeekCapabilities, TrackQueue, ValidatedAudioFile,
+    VolumeState, compute_replay_gain, prevent_clipping, validate_audio_file,
 };
 
 /// Maximum number of decoded PCM packet buffers kept in flight.
@@ -68,6 +69,8 @@ pub struct PlaybackSnapshot {
     pub replay_gain: ReplayGainConfig,
     /// Effective ReplayGain adjustment computed for the active track.
     pub replay_gain_result: ReplayGainResult,
+    /// Active 10-band equalizer configuration (`enabled = false`, `Flat` by default).
+    pub equalizer: EqualizerConfig,
     /// Error description recorded when playback enters [`PlaybackState::Error`].
     pub last_error: Option<String>,
 }
@@ -188,6 +191,32 @@ impl Default for AtomicGain {
     }
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct SharedEqualizerState {
+    revision: AtomicU64,
+    config: Mutex<EqualizerConfig>,
+}
+
+impl SharedEqualizerState {
+    fn update(&self, config: EqualizerConfig) {
+        let mut guard = self
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = config;
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+
+    fn snapshot(&self) -> (u64, EqualizerConfig) {
+        let rev = self.revision.load(Ordering::Acquire);
+        let cfg = *self
+            .config
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (rev, cfg)
+    }
+}
+
 #[derive(Default)]
 struct ControllerInner {
     revision: u64,
@@ -201,6 +230,8 @@ struct ControllerInner {
     replay_gain: ReplayGainConfig,
     replay_gain_result: ReplayGainResult,
     replay_gain_bits: AtomicGain,
+    equalizer: EqualizerConfig,
+    shared_eq: Arc<SharedEqualizerState>,
     seek_capabilities: SeekCapabilities,
     seek_coordinator: Option<Arc<SeekCoordinator>>,
     resume_after_seek: PlaybackState,
@@ -599,6 +630,7 @@ impl ControllerInner {
             is_next_preloaded: self.preloaded_next.is_some(),
             replay_gain: self.replay_gain,
             replay_gain_result: self.replay_gain_result,
+            equalizer: self.equalizer,
             last_error: self.last_error.clone(),
         }
     }
@@ -1155,6 +1187,53 @@ impl PlaybackController {
         Arc::clone(&self.lock_inner().replay_gain_bits.0)
     }
 
+    /// Returns the active [`EqualizerConfig`].
+    pub fn equalizer_config(&self) -> EqualizerConfig {
+        self.lock_inner().equalizer
+    }
+
+    /// Updates the 10-band equalizer configuration and notifies the active audio source.
+    pub fn set_equalizer_config(
+        &self,
+        config: EqualizerConfig,
+    ) -> Result<EqualizerConfig, AudioError> {
+        let validated = config.validated()?;
+        let mut inner = self.lock_inner();
+        inner.equalizer = validated;
+        inner.shared_eq.update(validated);
+        self.commit_and_notify(inner);
+        Ok(validated)
+    }
+
+    /// Applies an [`EqualizerPreset`] and enable/disable flag.
+    pub fn set_equalizer_preset(&self, preset: EqualizerPreset, enabled: bool) -> EqualizerConfig {
+        let cfg = EqualizerConfig::from_preset(preset, enabled);
+        let mut inner = self.lock_inner();
+        inner.equalizer = cfg;
+        inner.shared_eq.update(cfg);
+        self.commit_and_notify(inner);
+        cfg
+    }
+
+    /// Sets a single equalizer band gain in dB (`-12.0..=12.0`).
+    pub fn set_equalizer_band_gain(
+        &self,
+        band_index: usize,
+        gain_db: f32,
+    ) -> Result<EqualizerConfig, AudioError> {
+        let mut inner = self.lock_inner();
+        let mut updated = inner.equalizer;
+        updated.set_band_gain(band_index, gain_db)?;
+        inner.equalizer = updated;
+        inner.shared_eq.update(updated);
+        self.commit_and_notify(inner);
+        Ok(updated)
+    }
+
+    pub(crate) fn shared_eq_handle(&self) -> Arc<SharedEqualizerState> {
+        Arc::clone(&self.lock_inner().shared_eq)
+    }
+
     /// Increases volume by the default 5% step, clamped safely at unity gain (`1.0`).
     pub fn increase_volume(&self) -> f32 {
         self.adjust_volume(DEFAULT_VOLUME_STEP)
@@ -1369,6 +1448,7 @@ impl PlaybackController {
                 duration,
                 Arc::clone(&ready.decoder_done),
                 Arc::clone(&inner.replay_gain_bits.0),
+                Arc::clone(&inner.shared_eq),
             );
             player.set_volume(effective_volume);
             player.append(source);
@@ -1924,6 +2004,7 @@ fn play_single_queue_track(
         stream_info.duration,
         Arc::clone(&decoder_done),
         controller.replay_gain_bits_handle(),
+        controller.shared_eq_handle(),
     );
 
     let player = Player::connect_new(output.mixer());
@@ -2336,6 +2417,7 @@ fn join_decoder_worker(
 struct ChannelAudioSource {
     current_chunk: Vec<f32>,
     offset: usize,
+    channel_cursor: usize,
     underrun_silence_remaining: usize,
     rx: Receiver<Vec<f32>>,
     channels: ChannelCount,
@@ -2343,9 +2425,13 @@ struct ChannelAudioSource {
     total_duration: Option<Duration>,
     decoder_done: Arc<AtomicBool>,
     replay_gain_bits: Arc<AtomicU32>,
+    shared_eq: Arc<SharedEqualizerState>,
+    eq_revision: u64,
+    equalizer: EqualizerProcessor,
 }
 
 impl ChannelAudioSource {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         initial_chunk: Vec<f32>,
         rx: Receiver<Vec<f32>>,
@@ -2354,10 +2440,15 @@ impl ChannelAudioSource {
         total_duration: Option<Duration>,
         decoder_done: Arc<AtomicBool>,
         replay_gain_bits: Arc<AtomicU32>,
+        shared_eq: Arc<SharedEqualizerState>,
     ) -> Self {
+        let (eq_revision, eq_config) = shared_eq.snapshot();
+        let equalizer =
+            EqualizerProcessor::new(sample_rate.get(), usize::from(channels.get()), eq_config);
         Self {
             current_chunk: initial_chunk,
             offset: 0,
+            channel_cursor: 0,
             underrun_silence_remaining: 0,
             rx,
             channels,
@@ -2365,6 +2456,9 @@ impl ChannelAudioSource {
             total_duration,
             decoder_done,
             replay_gain_bits,
+            shared_eq,
+            eq_revision,
+            equalizer,
         }
     }
 }
@@ -2373,22 +2467,36 @@ impl Iterator for ChannelAudioSource {
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
+        let ch_count = usize::from(self.channels.get());
         if self.underrun_silence_remaining > 0 {
             self.underrun_silence_remaining -= 1;
+            self.channel_cursor = (self.channel_cursor + 1) % ch_count;
             return Some(0.0);
         }
 
         loop {
             if self.offset < self.current_chunk.len() {
+                let latest_eq_rev = self.shared_eq.revision.load(Ordering::Acquire);
+                if latest_eq_rev != self.eq_revision
+                    && let Ok(cfg) = self.shared_eq.config.try_lock()
+                {
+                    self.equalizer.update_config(*cfg);
+                    self.eq_revision = latest_eq_rev;
+                }
+
                 let raw = self.current_chunk[self.offset];
                 let rg = f32::from_bits(self.replay_gain_bits.load(Ordering::Relaxed));
-                let scaled = if rg.is_finite() && (rg - 1.0).abs() > f32::EPSILON {
+                let rg_scaled = if rg.is_finite() && (rg - 1.0).abs() > f32::EPSILON {
                     raw * rg
                 } else {
                     raw
                 };
-                let sample = prevent_clipping(scaled);
+                let eq_out = self
+                    .equalizer
+                    .process_sample(self.channel_cursor, rg_scaled);
+                let sample = prevent_clipping(eq_out);
                 self.offset += 1;
+                self.channel_cursor = (self.channel_cursor + 1) % ch_count;
                 return Some(sample);
             }
 
@@ -2403,7 +2511,8 @@ impl Iterator for ChannelAudioSource {
                         return None;
                     }
                     // Emit a full silent frame to preserve channel alignment.
-                    self.underrun_silence_remaining = usize::from(self.channels.get()) - 1;
+                    self.underrun_silence_remaining = ch_count - 1;
+                    self.channel_cursor = (self.channel_cursor + 1) % ch_count;
                     return Some(0.0);
                 }
             }
@@ -2454,6 +2563,7 @@ mod tests {
             None,
             done,
             Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            Arc::new(SharedEqualizerState::default()),
         );
         assert_eq!(src.channels(), channels);
         assert_eq!(src.sample_rate(), rate);
@@ -2477,6 +2587,7 @@ mod tests {
             None,
             Arc::clone(&done),
             Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            Arc::new(SharedEqualizerState::default()),
         );
 
         // Initial stereo frame
@@ -2987,6 +3098,7 @@ mod tests {
             None,
             done,
             Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            Arc::new(SharedEqualizerState::default()),
         );
         let samples: Vec<f32> = src.collect();
         assert_eq!(samples, vec![1.0, -1.0, 0.5, 0.0]);
@@ -3008,9 +3120,27 @@ mod tests {
             None,
             done,
             Arc::clone(&gain_bits),
+            Arc::new(SharedEqualizerState::default()),
         );
         let samples: Vec<f32> = src.collect();
         assert_eq!(samples, vec![0.4, -0.3]);
+    }
+
+    #[test]
+    fn controller_updates_equalizer_presets_and_bands() {
+        let controller = PlaybackController::new();
+        assert!(!controller.equalizer_config().enabled);
+        assert_eq!(controller.equalizer_config().preset, EqualizerPreset::Flat);
+
+        let rock = controller.set_equalizer_preset(EqualizerPreset::Rock, true);
+        assert!(rock.enabled);
+        assert_eq!(rock.preset, EqualizerPreset::Rock);
+        assert_eq!(controller.snapshot().equalizer, rock);
+
+        let custom = controller.set_equalizer_band_gain(0, 5.0).unwrap();
+        assert_eq!(custom.preset, EqualizerPreset::Custom);
+        assert_eq!(custom.band_gains_db[0], 5.0);
+        assert!(controller.set_equalizer_band_gain(99, 0.0).is_err());
     }
 
     #[test]

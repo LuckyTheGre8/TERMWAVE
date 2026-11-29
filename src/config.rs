@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::audio::ReplayGainConfig;
+use crate::audio::{EqualizerConfig, ReplayGainConfig};
 
 /// Errors produced when loading, validating, or persisting configuration.
 #[derive(Debug, Error)]
@@ -376,6 +376,8 @@ pub struct PlaybackConfig {
     pub seek_step_secs: u64,
     /// ReplayGain normalization preferences (`Off` by default).
     pub replay_gain: ReplayGainConfig,
+    /// 10-band equalizer configuration (disabled and flat by default).
+    pub equalizer: EqualizerConfig,
 }
 
 impl Default for PlaybackConfig {
@@ -384,6 +386,7 @@ impl Default for PlaybackConfig {
             default_volume_percent: 100,
             seek_step_secs: 5,
             replay_gain: ReplayGainConfig::default(),
+            equalizer: EqualizerConfig::default(),
         }
     }
 }
@@ -404,6 +407,9 @@ impl PlaybackConfig {
             )));
         }
         self.replay_gain
+            .validated()
+            .map_err(|err| ConfigError::Invalid(err.to_string()))?;
+        self.equalizer
             .validated()
             .map_err(|err| ConfigError::Invalid(err.to_string()))?;
         Ok(())
