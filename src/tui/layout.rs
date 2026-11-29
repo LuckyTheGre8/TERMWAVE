@@ -561,6 +561,10 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
                     format!("Output:  {}", np.output_format_label),
                     Style::default().fg(Color::DarkGray),
                 )));
+                lines.push(Line::from(Span::styled(
+                    format!("Stats:   {}", np.stats_line),
+                    Style::default().fg(Color::DarkGray),
+                )));
             }
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(

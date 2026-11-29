@@ -108,6 +108,53 @@ pub fn format_channel_configuration(channels: u16, layout: Option<&str>) -> Stri
     }
 }
 
+/// Formats a byte count into a human-readable binary file size (e.g. `"22.9 MB"`).
+pub fn format_file_size(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MB {
+        format!("{:.1} KB", b / KB)
+    } else if b < GB {
+        format!("{:.1} MB", b / MB)
+    } else {
+        format!("{:.2} GB", b / GB)
+    }
+}
+
+/// Estimates average bitrate in kbps from file size and duration when meaningful.
+///
+/// Returns `None` when file size is zero, duration is unknown/zero, or the
+/// computed rate rounds to zero.
+pub fn estimate_bitrate_kbps(file_size_bytes: u64, duration: Option<Duration>) -> Option<u32> {
+    let dur = duration?;
+    let secs = dur.as_secs_f64();
+    if file_size_bytes == 0 || secs <= 0.0 || !secs.is_finite() {
+        return None;
+    }
+    let kbps = ((file_size_bytes as f64 * 8.0) / secs / 1000.0).round();
+    if !kbps.is_finite() || kbps <= 0.0 {
+        return None;
+    }
+    Some(kbps.min(u32::MAX as f64) as u32)
+}
+
+/// Formats a sample rate in Hz as a concise kHz label (e.g. `"44.1 kHz"`, `"96 kHz"`).
+pub fn format_sample_rate_khz(sample_rate_hz: u32) -> String {
+    if sample_rate_hz == 0 {
+        return "Unavailable".to_string();
+    }
+    if sample_rate_hz.is_multiple_of(1000) {
+        format!("{} kHz", sample_rate_hz / 1000)
+    } else {
+        format!("{:.1} kHz", sample_rate_hz as f64 / 1000.0)
+    }
+}
+
 /// Maps Symphonia [`Channels`] bitflags to a standard channel layout label when recognized.
 pub(crate) fn detect_channel_layout(channels: Channels) -> Option<String> {
     let mono_left = Channels::FRONT_LEFT;
@@ -770,5 +817,28 @@ mod tests {
         let mono = extract_stream_info(&no_bps).unwrap();
         assert_eq!(mono.channel_configuration(), "1 ch (Mono)");
         assert_eq!(mono.bit_depth_label(), "Unavailable");
+    }
+
+    #[test]
+    fn formats_file_size_sample_rate_and_bitrate_statistics() {
+        assert_eq!(format_file_size(512), "512 B");
+        assert_eq!(format_file_size(1536), "1.5 KB");
+        assert_eq!(format_file_size(24 * 1024 * 1024), "24.0 MB");
+        assert_eq!(format_file_size(2 * 1024 * 1024 * 1024), "2.00 GB");
+
+        assert_eq!(format_sample_rate_khz(0), "Unavailable");
+        assert_eq!(format_sample_rate_khz(44_100), "44.1 kHz");
+        assert_eq!(format_sample_rate_khz(96_000), "96 kHz");
+
+        assert_eq!(
+            estimate_bitrate_kbps(0, Some(Duration::from_secs(60))),
+            None
+        );
+        assert_eq!(estimate_bitrate_kbps(1_000_000, None), None);
+        assert_eq!(estimate_bitrate_kbps(1_000_000, Some(Duration::ZERO)), None);
+        assert_eq!(
+            estimate_bitrate_kbps(12_000_000, Some(Duration::from_secs(120))),
+            Some(800)
+        );
     }
 }

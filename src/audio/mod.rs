@@ -17,7 +17,8 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub use decoder::{
-    AudioStreamInfo, DEFAULT_SEEK_STEP, FlacDecoder, SeekCapabilities, format_channel_configuration,
+    AudioStreamInfo, DEFAULT_SEEK_STEP, FlacDecoder, SeekCapabilities, estimate_bitrate_kbps,
+    format_channel_configuration, format_file_size, format_sample_rate_khz,
 };
 pub use output::{AudioOutput, OutputDeviceInfo, detect_default_output_device};
 pub use playback::{

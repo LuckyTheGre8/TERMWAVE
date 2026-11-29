@@ -6,7 +6,55 @@ use std::time::Duration;
 
 use ratatui::style::Color;
 
-use crate::audio::{PlaybackSnapshot, PlaybackState, format_channel_configuration};
+use crate::audio::{
+    PlaybackSnapshot, PlaybackState, estimate_bitrate_kbps, format_channel_configuration,
+    format_file_size, format_sample_rate_khz,
+};
+
+/// Detailed technical audio statistics for the currently loaded track.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioStatistics {
+    /// Source stream sample rate in Hz.
+    pub source_sample_rate: u32,
+    /// Human-readable source sample rate (e.g. `"96 kHz (96000 Hz)"`).
+    pub source_sample_rate_label: String,
+    /// Estimated average bitrate in kbps when meaningful, or `None` when unknown/zero.
+    pub bitrate_kbps: Option<u32>,
+    /// Formatted average bitrate (e.g. `"800 kbps"`), if meaningful.
+    pub bitrate_label: Option<String>,
+    /// Local file size in bytes.
+    pub file_size_bytes: u64,
+    /// Human-readable file size (e.g. `"22.9 MB"`).
+    pub file_size_label: String,
+    /// Track duration when known.
+    pub duration: Option<Duration>,
+    /// Formatted total duration (`MM:SS`, `HH:MM:SS`, or `"--:--"`).
+    pub duration_label: String,
+    /// Active output device sample rate in Hz, or `None` when unavailable.
+    pub output_sample_rate: Option<u32>,
+    /// Human-readable output sample rate (e.g. `"48 kHz (48000 Hz)"` or `"Unavailable"`).
+    pub output_sample_rate_label: String,
+}
+
+impl AudioStatistics {
+    /// Formats a concise one-line summary of the audio statistics for the TUI.
+    pub fn summary_line(&self) -> String {
+        let src = format_sample_rate_khz(self.source_sample_rate);
+        let out = self
+            .output_sample_rate
+            .map_or_else(|| "Unavailable".to_string(), format_sample_rate_khz);
+        match &self.bitrate_label {
+            Some(bitrate) => format!(
+                "Src: {src} | Bitrate: {bitrate} | Size: {} | Dur: {} | Out: {out}",
+                self.file_size_label, self.duration_label
+            ),
+            None => format!(
+                "Src: {src} | Size: {} | Dur: {} | Out: {out}",
+                self.file_size_label, self.duration_label
+            ),
+        }
+    }
+}
 
 /// Formatted now-playing display fields derived from a [`PlaybackSnapshot`].
 #[derive(Debug, Clone, PartialEq)]
@@ -37,6 +85,10 @@ pub struct NowPlayingInfo {
     pub decoded_format_label: String,
     /// Active system audio output format summary (sample rate, channels, backend sample format).
     pub output_format_label: String,
+    /// Detailed audio statistics for the loaded track, if any.
+    pub stats: Option<AudioStatistics>,
+    /// Single-line audio statistics summary for the Home panel.
+    pub stats_line: String,
     /// Compact one-line audio summary for the bottom playback bar.
     pub audio_info: String,
     /// Formatted `elapsed / total` duration string.
@@ -97,9 +149,40 @@ impl NowPlayingInfo {
             let codec_label = track.stream.codec.to_string();
             let bit_depth_label = track.stream.bit_depth_label();
             let channel_config_label = track.stream.channel_configuration();
-            let src_rate = format_khz(track.stream.sample_rate);
-            let out_rate = format_khz(track.output.sample_rate);
+            let src_rate = format_sample_rate_khz(track.stream.sample_rate);
+            let out_rate = format_sample_rate_khz(track.output.sample_rate);
             let out_channels = format_channel_configuration(track.output.channels, None);
+
+            let bitrate_kbps = estimate_bitrate_kbps(
+                track.file.size_bytes,
+                snapshot.duration.or(track.stream.duration),
+            );
+            let bitrate_label = bitrate_kbps.map(|kbps| format!("{kbps} kbps"));
+            let file_size_label = format_file_size(track.file.size_bytes);
+            let source_sample_rate_label = if track.stream.sample_rate > 0 {
+                format!("{src_rate} ({} Hz)", track.stream.sample_rate)
+            } else {
+                "Unavailable".to_string()
+            };
+            let output_sample_rate =
+                (track.output.sample_rate > 0).then_some(track.output.sample_rate);
+            let output_sample_rate_label = match output_sample_rate {
+                Some(rate) => format!("{out_rate} ({rate} Hz)"),
+                None => "Unavailable".to_string(),
+            };
+            let stats = AudioStatistics {
+                source_sample_rate: track.stream.sample_rate,
+                source_sample_rate_label,
+                bitrate_kbps,
+                bitrate_label,
+                file_size_bytes: track.file.size_bytes,
+                file_size_label,
+                duration: snapshot.duration.or(track.stream.duration),
+                duration_label: total_label.clone(),
+                output_sample_rate,
+                output_sample_rate_label,
+            };
+            let stats_line = stats.summary_line();
 
             let source_format_label = match track.stream.bits_per_sample {
                 Some(bits) => {
@@ -142,6 +225,8 @@ impl NowPlayingInfo {
                 source_format_label,
                 decoded_format_label,
                 output_format_label,
+                stats: Some(stats),
+                stats_line,
                 audio_info,
                 position_label,
                 volume_label,
@@ -169,6 +254,8 @@ impl NowPlayingInfo {
                 source_format_label: "No source stream".to_string(),
                 decoded_format_label: "32-bit float PCM (f32) idle".to_string(),
                 output_format_label: "Not initialized".to_string(),
+                stats: None,
+                stats_line: "No active audio statistics".to_string(),
                 audio_info: "FLAC Lossless Engine Ready".to_string(),
                 position_label,
                 volume_label,
@@ -247,14 +334,6 @@ fn format_duration(duration: Duration) -> String {
         format!("{hours}:{mins:02}:{secs:02}")
     } else {
         format!("{mins:02}:{secs:02}")
-    }
-}
-
-fn format_khz(sample_rate_hz: u32) -> String {
-    if sample_rate_hz.is_multiple_of(1000) {
-        format!("{} kHz", sample_rate_hz / 1000)
-    } else {
-        format!("{:.1} kHz", sample_rate_hz as f64 / 1000.0)
     }
 }
 
@@ -341,6 +420,21 @@ mod tests {
         assert_eq!(np.position_label, "01:05 / 04:00");
         assert_eq!(np.volume_label, "Vol 85%");
         assert_eq!(np.queue_label.as_deref(), Some("[2/5]"));
+
+        let stats = np.stats.as_ref().expect("active track should have stats");
+        assert_eq!(stats.source_sample_rate, 96_000);
+        assert_eq!(stats.source_sample_rate_label, "96 kHz (96000 Hz)");
+        assert_eq!(stats.bitrate_kbps, Some(800));
+        assert_eq!(stats.bitrate_label.as_deref(), Some("800 kbps"));
+        assert_eq!(stats.file_size_bytes, 24_000_000);
+        assert_eq!(stats.file_size_label, "22.9 MB");
+        assert_eq!(stats.duration_label, "04:00");
+        assert_eq!(stats.output_sample_rate, Some(48_000));
+        assert_eq!(stats.output_sample_rate_label, "48 kHz (48000 Hz)");
+        assert_eq!(
+            np.stats_line,
+            "Src: 96 kHz | Bitrate: 800 kbps | Size: 22.9 MB | Dur: 04:00 | Out: 48 kHz"
+        );
     }
 
     #[test]
@@ -364,13 +458,17 @@ mod tests {
         assert_eq!(idle.channel_config_label, "—");
         assert_eq!(idle.source_format_label, "No source stream");
         assert_eq!(idle.decoded_format_label, "32-bit float PCM (f32) idle");
+        assert!(idle.stats.is_none());
+        assert_eq!(idle.stats_line, "No active audio statistics");
 
         let mut no_bps_snap = sample_snapshot(TrackMetadata::default(), PlaybackState::Playing);
         if let Some(track) = &mut no_bps_snap.track {
             track.stream.bits_per_sample = None;
             track.stream.channels = 6;
             track.stream.channel_layout = Some("5.1".to_string());
+            track.output.sample_rate = 0;
         }
+        no_bps_snap.duration = None;
         let no_bps_np = NowPlayingInfo::from_snapshot(&no_bps_snap);
         assert_eq!(no_bps_np.bit_depth_label, "Unavailable");
         assert_eq!(no_bps_np.channel_config_label, "6 ch (5.1)");
@@ -378,6 +476,10 @@ mod tests {
             no_bps_np.source_format_label,
             "FLAC • 96 kHz • 6 ch (5.1) (bit depth unavailable)"
         );
+        let no_bps_stats = no_bps_np.stats.as_ref().unwrap();
+        assert_eq!(no_bps_stats.output_sample_rate, None);
+        assert_eq!(no_bps_stats.output_sample_rate_label, "Unavailable");
+        assert_eq!(no_bps_stats.bitrate_kbps, Some(800));
     }
 
     #[test]

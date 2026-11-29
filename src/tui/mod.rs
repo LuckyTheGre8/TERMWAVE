@@ -39,7 +39,9 @@ pub use keymap::{
     resolve_key_action, resolve_key_action_with_config,
 };
 pub use layout::{DashboardLayout, FocusRegion, NavSection, render_dashboard};
-pub use now_playing::{NowPlayingInfo, compute_progress_ratio, seek_target_from_column};
+pub use now_playing::{
+    AudioStatistics, NowPlayingInfo, compute_progress_ratio, seek_target_from_column,
+};
 pub use search::{SearchResultItem, SearchViewState};
 pub use terminal::{TuiTerminal, install_panic_restore_hook, restore_terminal_state};
 pub use theme::TuiTheme;

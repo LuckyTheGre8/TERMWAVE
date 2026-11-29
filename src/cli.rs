@@ -430,23 +430,29 @@ fn print_track_info(info: &PlaybackTrackInfo, track_index: Option<usize>, track_
         (None, None) => String::new(),
     };
 
+    let file_size = crate::audio::format_file_size(info.file.size_bytes);
+    let bitrate_part =
+        crate::audio::estimate_bitrate_kbps(info.file.size_bytes, info.stream.duration)
+            .map(|kbps| format!(" | {kbps} kbps"))
+            .unwrap_or_default();
+
     if track_count > 1
         && let Some(idx) = track_index
     {
         println!(
-            "Track:   [{}/{}] {display_name}{album_details} ({} bytes)",
+            "Track:   [{}/{}] {display_name}{album_details} ({file_size}, {} bytes)",
             idx + 1,
             track_count,
             info.file.size_bytes
         );
     } else {
         println!(
-            "Track:   {display_name}{album_details} ({} bytes)",
+            "Track:   {display_name}{album_details} ({file_size}, {} bytes)",
             info.file.size_bytes
         );
     }
     println!(
-        "Source:  {} | {} Hz | {} | {} | {}",
+        "Source:  {} | {} Hz | {} | {} | {}{bitrate_part}",
         info.stream.codec,
         info.stream.sample_rate,
         bit_depth,
