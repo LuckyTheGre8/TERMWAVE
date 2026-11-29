@@ -31,7 +31,7 @@ src/
 - Handles command-line entry, `--help` / `--version`, and delegates work to lower-level subsystems (`audio`, `tui`).
 - Must not own decoding, audio device management, or database logic.
 
-### `tui` (`src/tui/mod.rs`, `src/tui/terminal.rs`, `src/tui/layout.rs`, `src/tui/browser.rs`, `src/tui/now_playing.rs`, `src/tui/keymap.rs`, `src/tui/search.rs`, `src/tui/theme.rs`)
+### `tui` (`src/tui/mod.rs`, `src/tui/terminal.rs`, `src/tui/layout.rs`, `src/tui/browser.rs`, `src/tui/now_playing.rs`, `src/tui/keymap.rs`, `src/tui/search.rs`, `src/tui/theme.rs`, `src/tui/artwork.rs`)
 - Integrates `ratatui` and `crossterm` for the interactive terminal user interface (`termwave tui`).
 - Terminal lifecycle (`terminal.rs`): `TuiTerminal::enter()` enables raw mode, enters the alternate screen, hides the cursor, and installs a chained panic-restoration hook (`install_panic_restore_hook`). `TuiTerminal::restore()` and `Drop` guarantee idempotent restoration on exit, error, or panic.
 - Responsive dashboard (`layout.rs`): `DashboardLayout::compute` adapts header, navigation sidebar (`NavSection` across Home, Library, Artists, Albums, Playlists, Queue, Favorites, Recently Played, Search, Settings), main content panel, bottom playback bar, and the `?` Help overlay across wide, medium, and compact terminal sizes.
@@ -41,6 +41,7 @@ src/
 - Interactive playback queue (`mod.rs`, `layout.rs`, `audio/playback.rs`, `audio/queue.rs`): `QueueSnapshot` synchronizes active and upcoming tracks from `PlaybackController`, supporting enqueuing from track-backed library views, removing items, reordering (`K`/`J`), clearing, and jumping to queued tracks (`Enter`).
 - Interactive search (`search.rs`, `layout.rs`): `SearchViewState` and `SearchResultItem` connect interactive `/` text-input mode with database and in-memory filtering across tracks, artists, and albums, supporting keyboard result navigation and enqueuing.
 - Themes & settings (`config.rs`, `tui/theme.rs`, `layout.rs`): `AppConfig` persists `ThemeConfig` (built-in presets + named/hex colors), `KeybindingsConfig`, and `PlaybackConfig` as TOML with sensible defaults; `TuiTheme` resolves colors into Ratatui styles and `NavSection::Settings` displays preferences with live theme preset cycling (`t` / `Enter`).
+- Terminal artwork (`tui/artwork.rs`, `layout.rs`): `TerminalArtworkState` detects Kitty/iTerm2/TextPlaceholder support, caches extracted embedded artwork per track, emits Kitty cleanup sequences on track change/resize/exit, and renders aspect-ratio-preserving placeholders in the `Home` dashboard.
 - Rendering loop (`mod.rs`): Event-driven `run_tui_loop` polls Crossterm events at `DEFAULT_TICK_RATE`, synchronizes `PlaybackSnapshot` and `QueueSnapshot` changes without redundant redraws, handles terminal resize events, and exits cleanly on `'q'`, `Esc`, `Ctrl+C`, or external shutdown signals.
 
 ### `audio` (`src/audio/`)

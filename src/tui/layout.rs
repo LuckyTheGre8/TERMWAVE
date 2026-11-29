@@ -557,12 +557,38 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 "Tab / Enter: focus list  |  Up/Down (j/k): navigate  |  q: quit",
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(state.theme.muted),
             )));
-            let panel = Paragraph::new(lines)
-                .alignment(Alignment::Left)
-                .block(block);
-            frame.render_widget(panel, area);
+
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+            if inner.width >= 48 && inner.height >= 8 {
+                let cols = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Min(24), Constraint::Length(26)])
+                    .split(inner);
+                frame.render_widget(Paragraph::new(lines).alignment(Alignment::Left), cols[0]);
+
+                let art_block = Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(state.theme.border_unfocused))
+                    .title(format!("Artwork ({})", state.artwork.protocol));
+                let art_inner = art_block.inner(cols[1]);
+                frame.render_widget(art_block, cols[1]);
+                let art_lines: Vec<Line> = state
+                    .artwork
+                    .placeholder_lines(art_inner.width, art_inner.height)
+                    .into_iter()
+                    .map(|l| Line::from(Span::styled(l, Style::default().fg(state.theme.muted))))
+                    .collect();
+                frame.render_widget(
+                    Paragraph::new(art_lines).alignment(Alignment::Center),
+                    art_inner,
+                );
+            } else {
+                let panel = Paragraph::new(lines).alignment(Alignment::Left);
+                frame.render_widget(panel, inner);
+            }
         }
         NavSection::Search => {
             let inner = block.inner(area);

@@ -1,8 +1,8 @@
 # Termwave Development Log & Feature Inventory
 
 **Last Updated:** 2026-11-29  
-**Current Roadmap Position:** Phase 32 / 57 (Stage 4 — Terminal User Interface)  
-**Latest Commit:** Phase 32 (`feat: add customizable themes and settings`)
+**Current Roadmap Position:** Phase 33 / 57 (Stage 4 / Milestone 4 Complete)  
+**Latest Commit:** Phase 33 (`feat: render album artwork in terminal`)
 
 ---
 
@@ -14,12 +14,12 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 - **Milestone 1 — Working Local FLAC Player** (Stage 1, Phases 01–08): Complete
 - **Milestone 2 — Functional Audio Engine** (Stage 2, Phases 09–15): Complete
 - **Milestone 3 — Persistent Music Library** (Stage 3, Phases 16–23): Complete
-- **Milestone 4 — Full Interactive Terminal Music Player** (Stage 4, Phases 24–33): In Progress (Phases 24–32 complete)
+- **Milestone 4 — Full Interactive Terminal Music Player** (Stage 4, Phases 24–33): Complete
 
 ### Verification Baseline
 - `cargo fmt --check`: Passing
 - `cargo clippy --all-targets -- -D warnings`: 0 warnings
-- `cargo test`: **160 tests passing** (125 unit tests, 11 `flac_decoding` integration tests, 24 `playback_pipeline` integration tests)
+- `cargo test`: **164 tests passing** (129 unit tests, 11 `flac_decoding` integration tests, 24 `playback_pipeline` integration tests)
 - `cargo doc --no-deps`: Clean
 - `cargo build` & `cargo build --release`: Clean
 
@@ -77,6 +77,8 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 | **29** | Playback progress | `f6e8439` `feat: add playback progress visualization` | Added Ratatui `LineGauge` progress bar with elapsed/total duration (`MM:SS` / `HH:MM:SS`), `0`–`9` percentage seeking + `seek_target_from_column`, and sub-second redraw throttling. |
 | **30** | Playback queue | `9f1965e` `feat: add interactive playback queue` | Added `QueueSnapshot` synchronization on `PlaybackController`/`TrackQueue`, interactive `Queue` section display (active + upcoming tracks), and TUI actions to add (`a`), remove (`d`/`Del`), reorder (`K`/`J`), clear (`c`), and jump (`Enter`). |
 | **31** | Search interface | `feat: add interactive library search` | Added `src/tui/search.rs` (`SearchViewState`, `SearchResultItem`), `/` interactive query input mode (`text_input_active`), category-badged results (`[Track]`, `[Artist]`, `[Album]`), and keyboard result navigation & enqueuing. |
+| **32** | Themes and settings | `ff0ae4d` `feat: add customizable themes and settings` | Added `TuiTheme` and `SettingsView` (`src/tui/settings.rs` / `src/config/mod.rs`), persisted theme/shortcut preferences to TOML, and configurable keybindings via `resolve_key_action_with_config`. |
+| **33** | Terminal artwork | `feat: render album artwork in terminal` | Added `src/tui/artwork.rs` (`TerminalImageProtocol` for Kitty, iTerm2, and text-placeholder fallback, escape-sequence encoding/cleanup, resize invalidation, track caching) and integrated the `Home` artwork pane in `src/tui/layout.rs`. |
 
 ---
 

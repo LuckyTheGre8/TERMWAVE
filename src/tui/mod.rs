@@ -4,6 +4,7 @@
 //! the event-driven rendering loop while keeping audio decoding and playback
 //! decoupled.
 
+pub mod artwork;
 pub mod browser;
 pub mod keymap;
 pub mod layout;
@@ -27,6 +28,11 @@ use crate::audio::{AudioError, PlaybackController, PlaybackSnapshot, QueueSnapsh
 use crate::config::{AppConfig, ThemeConfig};
 use crate::library::{LibraryDatabase, LibraryError};
 
+pub use artwork::{
+    TERMWAVE_ARTWORK_IMAGE_ID, TerminalArtworkState, TerminalImageProtocol,
+    detect_protocol_from_env, detect_terminal_image_protocol, encode_iterm2_image,
+    encode_kitty_png, kitty_delete_sequence,
+};
 pub use browser::{LibraryBrowser, ListCursor};
 pub use keymap::{
     DOCUMENTED_SHORTCUTS, RepeatMode, ShortcutDoc, TuiAction, dispatch_playback_action,
@@ -129,6 +135,8 @@ pub struct TuiState {
     pub config: AppConfig,
     /// Resolved Ratatui color palette derived from `config.theme`.
     pub theme: TuiTheme,
+    /// Cached terminal album artwork state and protocol cleanup tracking.
+    pub artwork: TerminalArtworkState,
     /// Selection cursor for the Queue section.
     queue_cursor: ListCursor,
 }
@@ -161,6 +169,7 @@ impl TuiState {
             text_input_active: false,
             config,
             theme,
+            artwork: TerminalArtworkState::default(),
             queue_cursor: ListCursor::default(),
         }
     }
@@ -222,7 +231,8 @@ impl TuiState {
             || self.playback.muted != snapshot.muted
             || self.playback.last_error != snapshot.last_error;
         self.playback = snapshot;
-        if changed {
+        let art_changed = self.artwork.sync_for_track(self.playback.track.as_ref());
+        if changed || art_changed {
             self.needs_redraw = true;
         }
     }
@@ -359,6 +369,7 @@ impl TuiState {
             }
             TuiInputEvent::Resize(cols, rows) => {
                 self.terminal_size = (cols, rows);
+                self.artwork.handle_resize(None);
                 self.needs_redraw = true;
                 TuiAction::Noop
             }
@@ -1194,5 +1205,20 @@ mod tests {
             KeyModifiers::NONE,
         )));
         assert!(state.should_quit);
+    }
+
+    #[test]
+    fn renders_home_artwork_placeholder_and_handles_compact_resize() {
+        let mut state = TuiState::new();
+        state.terminal_size = (100, 30);
+        state.active_section = NavSection::Home;
+
+        let wide_render = render_to_string(100, 30, &state);
+        assert!(wide_render.contains("Artwork"));
+        assert!(wide_render.contains("No Artwork"));
+
+        // Compact viewport omits side artwork pane cleanly without panicking
+        let compact_render = render_to_string(50, 14, &state);
+        assert!(compact_render.contains("Library Overview"));
     }
 }

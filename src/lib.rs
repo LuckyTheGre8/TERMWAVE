@@ -33,7 +33,8 @@ pub use metadata::{
 pub use tui::{
     DEFAULT_TICK_RATE, DOCUMENTED_SHORTCUTS, DashboardLayout, FocusRegion, LibraryBrowser,
     ListCursor, NavSection, NowPlayingInfo, RepeatMode, SearchResultItem, SearchViewState,
-    ShortcutDoc, TuiAction, TuiError, TuiInputEvent, TuiState, TuiTerminal, compute_progress_ratio,
-    dispatch_playback_action, render_dashboard, resolve_key_action, run_tui,
-    run_tui_with_controller, seek_target_from_column,
+    ShortcutDoc, TERMWAVE_ARTWORK_IMAGE_ID, TerminalArtworkState, TerminalImageProtocol, TuiAction,
+    TuiError, TuiInputEvent, TuiState, TuiTerminal, TuiTheme, compute_progress_ratio,
+    detect_terminal_image_protocol, dispatch_playback_action, render_dashboard, resolve_key_action,
+    resolve_key_action_with_config, run_tui, run_tui_with_controller, seek_target_from_column,
 };
