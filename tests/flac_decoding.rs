@@ -5,8 +5,9 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use termwave::audio::{
-    AudioError, FlacDecoder, LocalFileSource, MemoryAudioSource,
-    NonSeekableSource as EngineNonSeekableSource,
+    AudioError, BufferedStreamSource, FlacDecoder, LocalFileSource, MIN_STREAM_BUFFER_BYTES,
+    MemoryAudioSource, NonSeekableSource as EngineNonSeekableSource, SourceCapabilities,
+    SourceKind, StreamBufferConfig,
 };
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -355,4 +356,51 @@ fn audio_source_non_seekable_wrapper_rejects_decoder_seeking() {
         decoder.seek(std::time::Duration::from_millis(15)),
         Err(AudioError::SeekUnsupported(_))
     ));
+}
+
+#[test]
+fn decodes_flac_through_bounded_streaming_buffer_with_partial_reads() {
+    struct SmallChunkReader {
+        inner: Cursor<Vec<u8>>,
+    }
+
+    impl std::io::Read for SmallChunkReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let cap = buf.len().min(333);
+            self.inner.read(&mut buf[..cap])
+        }
+    }
+
+    let bytes =
+        fs::read(fixture_path("sine_24bit_192000_stereo.flac")).expect("read fixture bytes");
+    let config = StreamBufferConfig {
+        capacity_bytes: MIN_STREAM_BUFFER_BYTES,
+        prebuffer_bytes: 4096,
+        read_chunk_size: 1024,
+        underrun_timeout_ms: 2_000,
+    };
+
+    let (source, producer_handle) = BufferedStreamSource::from_reader(
+        "http://example.test/192k.flac",
+        SourceKind::HttpStream,
+        SmallChunkReader {
+            inner: Cursor::new(bytes),
+        },
+        SourceCapabilities::streaming(),
+        config,
+    )
+    .expect("create buffered stream source");
+
+    let mut decoder = FlacDecoder::from_audio_source(Box::new(source))
+        .expect("decode buffered 192kHz FLAC stream");
+    assert!(!decoder.is_seekable());
+    assert_eq!(decoder.stream_info().sample_rate, 192_000);
+    assert_eq!(decoder.stream_info().bits_per_sample, Some(24));
+
+    let (packets, total_samples, peak) = decode_all(&mut decoder).expect("decode full stream");
+    assert!(packets >= 2);
+    assert_eq!(total_samples, 19_200 * 2);
+    assert!(peak > 0.05);
+
+    producer_handle.join().expect("producer thread finishes");
 }

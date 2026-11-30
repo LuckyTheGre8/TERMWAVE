@@ -1,8 +1,8 @@
 # Termwave Development Log & Feature Inventory
 
 **Last Updated:** 2026-11-30  
-**Current Roadmap Position:** Phase 42 / 57 (Stage 6: Streaming Infrastructure In Progress)  
-**Latest Commit:** Phase 42 (`refactor: decouple playback from local files`)
+**Current Roadmap Position:** Phase 43 / 57 (Stage 6: Streaming Infrastructure In Progress)  
+**Latest Commit:** Phase 43 (`feat: add streaming buffer architecture`)
 
 ---
 
@@ -20,7 +20,7 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 ### Verification Baseline
 - `cargo fmt --check`: Passing
 - `cargo clippy --all-targets -- -D warnings`: 0 warnings
-- `cargo test`: **197 tests passing** (158 unit tests, 13 `flac_decoding` integration tests, 26 `playback_pipeline` integration tests)
+- `cargo test`: **204 tests passing** (164 unit tests, 14 `flac_decoding` integration tests, 26 `playback_pipeline` integration tests)
 - `cargo doc --no-deps`: Clean
 - `cargo build` & `cargo build --release`: Clean
 
@@ -93,7 +93,8 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 
 | Phase | Title | Commit | Key Deliverables & Features |
 |---|---|---|---|
-| **42** | Generalize audio source architecture | `refactor: decouple playback from local files` | Added `src/audio/source.rs` (`AudioSource` trait, `SourceKind`, `SeekBehavior`, `SourceCapabilities`, `SourceLifecycleState`, `SourceDescriptor`, `LocalFileSource`, `MemoryAudioSource`, `NonSeekableSource`, `BoxedAudioSourceMediaBridge`), decoupled `FlacDecoder::from_audio_source` and `PreloadedTrack::from_local_source`, integrated into `play_single_queue_track` & `queue_gapless_next`, and verified seekable/non-seekable stream compliance. |
+| **42** | Generalize audio source architecture | `10076c8` `refactor: decouple playback from local files` | Added `src/audio/source.rs` (`AudioSource` trait, `SourceKind`, `SeekBehavior`, `SourceCapabilities`, `SourceLifecycleState`, `SourceDescriptor`, `LocalFileSource`, `MemoryAudioSource`, `NonSeekableSource`, `BoxedAudioSourceMediaBridge`), decoupled `FlacDecoder::from_audio_source` and `PreloadedTrack::from_local_source`, integrated into `play_single_queue_track` & `queue_gapless_next`, and verified seekable/non-seekable stream compliance. |
+| **43** | Streaming buffer architecture | `feat: add streaming buffer architecture` | Added `src/audio/buffer.rs` (`StreamBuffer`, `StreamBufferProducer`, `StreamBufferConsumer`, `StreamBufferConfig`, `BufferStatus`, `BufferedStreamSource`), bounded ring buffering with backpressure, partial-read & `Interrupted` handling, prebuffer thresholds, underrun tracking/timeouts, background producer thread isolation, and `PlaybackConfig::stream_buffer` TOML persistence. |
 
 ---
 
@@ -101,6 +102,7 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 
 ### Audio Engine (`src/audio/`)
 - **Audio Source Abstraction (`source.rs`)**: `AudioSource` trait decoupling decoding and playback from direct filesystem assumptions; `SourceCapabilities` (seekable, content length, MIME type, stream title), `SeekBehavior`, `SourceLifecycleState`, `SourceDescriptor`, `LocalFileSource`, `MemoryAudioSource`, `NonSeekableSource`, and `BoxedAudioSourceMediaBridge` Symphonia bridge.
+- **Streaming Buffer (`buffer.rs`)**: Thread-safe bounded ring buffer (`StreamBuffer` / `BufferedStreamSource`) with configurable capacity, prebuffering, partial-read handling, backpressure, and underrun telemetry.
 - **FLAC Decoding (`decoder.rs`)**: Lossless 16-bit and 24-bit PCM decoding across 44.1 kHz, 48 kHz, 96 kHz, and 192 kHz (mono/stereo) via Symphonia; explicit `SeekCapabilities`.
 - **File Validation (`validation.rs`)**: Pre-decode validation for missing files, directories, 0-byte files, permissions/locks, extensions, and `"fLaC"` magic bytes.
 - **Output Backend (`output.rs`)**: `rodio` + `cpal` output stream initialization, device info reporting, and async device-disconnection detection.

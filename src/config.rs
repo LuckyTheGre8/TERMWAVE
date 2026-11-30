@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::audio::{
-    EqualizerConfig, OutputBackend, OutputMode, ReplayGainConfig, VisualizerConfig,
+    EqualizerConfig, OutputBackend, OutputMode, ReplayGainConfig, StreamBufferConfig,
+    VisualizerConfig,
 };
 
 /// Errors produced when loading, validating, or persisting configuration.
@@ -388,6 +389,8 @@ pub struct PlaybackConfig {
     pub equalizer: EqualizerConfig,
     /// Real-time FFT spectrum visualizer configuration.
     pub visualizer: VisualizerConfig,
+    /// Streaming audio ring buffer configuration.
+    pub stream_buffer: StreamBufferConfig,
 }
 
 impl Default for PlaybackConfig {
@@ -401,6 +404,7 @@ impl Default for PlaybackConfig {
             replay_gain: ReplayGainConfig::default(),
             equalizer: EqualizerConfig::default(),
             visualizer: VisualizerConfig::default(),
+            stream_buffer: StreamBufferConfig::default(),
         }
     }
 }
@@ -435,6 +439,9 @@ impl PlaybackConfig {
             .map_err(|err| ConfigError::Invalid(err.to_string()))?;
         self.visualizer
             .validated()
+            .map_err(|err| ConfigError::Invalid(err.to_string()))?;
+        self.stream_buffer
+            .validate()
             .map_err(|err| ConfigError::Invalid(err.to_string()))?;
         Ok(())
     }

@@ -5,6 +5,7 @@
 //! Audio callbacks and real-time processing remain strictly isolated from
 //! terminal rendering and blocking library operations.
 
+pub mod buffer;
 pub mod decoder;
 pub mod equalizer;
 pub mod output;
@@ -20,6 +21,12 @@ use std::fmt;
 use std::path::PathBuf;
 use thiserror::Error;
 
+pub use buffer::{
+    BufferStatus, BufferedStreamSource, DEFAULT_PREBUFFER_BYTES, DEFAULT_READ_CHUNK_BYTES,
+    DEFAULT_STREAM_BUFFER_BYTES, DEFAULT_UNDERRUN_TIMEOUT_MS, MAX_READ_CHUNK_BYTES,
+    MAX_STREAM_BUFFER_BYTES, MIN_READ_CHUNK_BYTES, MIN_STREAM_BUFFER_BYTES, StreamBuffer,
+    StreamBufferConfig, StreamBufferConsumer, StreamBufferProducer,
+};
 pub use decoder::{
     AudioStreamInfo, DEFAULT_SEEK_STEP, FlacDecoder, SeekCapabilities, estimate_bitrate_kbps,
     format_channel_configuration, format_file_size, format_sample_rate_khz,
