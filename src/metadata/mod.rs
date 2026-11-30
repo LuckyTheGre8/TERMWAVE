@@ -171,15 +171,13 @@ pub fn extract_metadata(path: impl AsRef<Path>) -> Result<TrackMetadata, Metadat
 }
 
 /// Extracts metadata from an open local file and path hint.
-pub fn extract_metadata_from_file(
-    mut file: File,
-    path: &Path,
-) -> Result<TrackMetadata, MetadataError> {
+pub fn extract_metadata_from_file(file: File, path: &Path) -> Result<TrackMetadata, MetadataError> {
+    let mut reader = std::io::BufReader::with_capacity(16 * 1024, file);
     let oversized_artwork =
-        artwork::check_flac_picture_block_sizes(&mut file, DEFAULT_MAX_ARTWORK_BYTES).is_err();
+        artwork::check_flac_picture_block_sizes(&mut reader, DEFAULT_MAX_ARTWORK_BYTES).is_err();
     let parse_options = ParseOptions::new().read_cover_art(!oversized_artwork);
 
-    let tagged_file = Probe::new(file)
+    let tagged_file = Probe::new(reader)
         .guess_file_type()
         .map_err(|err| map_io_error(err, path))?
         .options(parse_options)

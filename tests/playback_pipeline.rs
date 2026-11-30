@@ -1960,3 +1960,90 @@ fn aborts_stalled_remote_http_stream_promptly_on_shutdown() {
     release_server.store(true, Ordering::Release);
     server.join().unwrap();
 }
+
+#[test]
+fn maintains_playback_stability_under_concurrent_library_search_eq_and_visualizer_load() {
+    use termwave::audio::{EqualizerPreset, SpectrumAnalyzer, VisualizerConfig};
+
+    let temp_dir = std::env::temp_dir().join("termwave_phase51_load_stability");
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).expect("create load temp dir");
+
+    let mut playlist = Vec::new();
+    for i in 0..4 {
+        let p = temp_dir.join(format!("load_{i:02}.flac"));
+        let src = if i % 2 == 0 {
+            "sine_16bit_44100_stereo.flac"
+        } else {
+            "sine_24bit_48000_stereo.flac"
+        };
+        fs::copy(fixture_path(src), &p).unwrap();
+        playlist.push(p);
+    }
+
+    let controller = PlaybackController::new();
+    controller.set_visualizer_enabled(true);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+
+    let tap = controller.sample_tap();
+    let vis_done = Arc::clone(&done);
+    let eq_ctrl = controller.clone();
+    let vis_thread = thread::spawn(move || {
+        let vis_cfg = VisualizerConfig::default();
+        let mut analyzer = SpectrumAnalyzer::new(vis_cfg.fft_size, vis_cfg.band_count);
+        let presets = [
+            EqualizerPreset::Flat,
+            EqualizerPreset::Rock,
+            EqualizerPreset::Jazz,
+            EqualizerPreset::BassBoost,
+        ];
+        let mut tick = 0usize;
+        while !vis_done.load(Ordering::Acquire) {
+            let bands = analyzer.analyze_from_tap(&tap, &vis_cfg);
+            assert_eq!(bands.len(), vis_cfg.band_count);
+            if tick.is_multiple_of(10) {
+                eq_ctrl.set_equalizer_preset(presets[(tick / 10) % presets.len()], true);
+                eq_ctrl.cycle_replay_gain_mode();
+            }
+            tick = tick.wrapping_add(1);
+            thread::sleep(Duration::from_millis(8));
+        }
+    });
+
+    let scan_dir = temp_dir.clone();
+    let lib_done = Arc::clone(&done);
+    let lib_thread = thread::spawn(move || {
+        let mut db = termwave::LibraryDatabase::open_in_memory().expect("open load test db");
+        let _ = termwave::index_directory(
+            &mut db,
+            &scan_dir,
+            &termwave::ScanOptions::default(),
+            &termwave::IndexOptions::default(),
+        )
+        .expect("index under playback load");
+
+        while !lib_done.load(Ordering::Acquire) {
+            let tracks = db.list_tracks().expect("list indexed tracks under load");
+            assert_eq!(tracks.len(), 4);
+            let _ = db
+                .search_tracks("flac", termwave::SearchOptions::default())
+                .expect("fts query under load");
+            thread::sleep(Duration::from_millis(12));
+        }
+    });
+
+    let result =
+        play_local_playlist_with_controller(&playlist, controller.clone(), shutdown, |_| {});
+    done.store(true, Ordering::Release);
+    vis_thread.join().unwrap();
+    lib_thread.join().unwrap();
+
+    match result {
+        Ok(summary) => assert_eq!(summary.final_state, PlaybackState::Ended),
+        Err(AudioError::NoOutputDevice) => {}
+        Err(other) => panic!("playback failed under concurrent load: {other}"),
+    }
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

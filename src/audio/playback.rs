@@ -287,6 +287,7 @@ struct ReadySeek {
     landed_position: Duration,
     rx: Receiver<Vec<f32>>,
     decoder_done: Arc<AtomicBool>,
+    recycle_tx: Option<SyncSender<Vec<f32>>>,
 }
 
 impl SeekCoordinator {
@@ -1575,7 +1576,7 @@ impl PlaybackController {
         let effective_volume = inner.volume.effective_level();
         inner.accumulated_elapsed = ready.landed_position;
         if let Some(player) = &inner.player {
-            let source = ChannelAudioSource::new(
+            let mut source = ChannelAudioSource::new(
                 Vec::new(),
                 ready.rx,
                 channels,
@@ -1586,6 +1587,9 @@ impl PlaybackController {
                 Arc::clone(&inner.shared_eq),
                 Arc::clone(&inner.sample_tap),
             );
+            if let Some(recycle_tx) = ready.recycle_tx {
+                source = source.with_chunk_recycler(recycle_tx);
+            }
             player.set_volume(effective_volume);
             player.append(source);
             match target_state {
@@ -2403,9 +2407,12 @@ fn play_decoded_track(
         )));
     }
 
+    let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<f32>>(PACKET_CHANNEL_CAPACITY * 2);
     let decoder_handle = spawn_decoder_worker(
         decoder,
         tx,
+        recycle_tx.clone(),
+        recycle_rx,
         Arc::clone(&stop_decoder),
         Arc::clone(&decoder_done),
         Arc::clone(&shared_error),
@@ -2460,7 +2467,8 @@ fn play_decoded_track(
         controller.shared_eq_handle(),
         controller.sample_tap(),
     )
-    .with_finished_flag(Arc::clone(&source_finished));
+    .with_finished_flag(Arc::clone(&source_finished))
+    .with_chunk_recycler(recycle_tx);
 
     let player = Player::connect_new(output.mixer());
     player.append(source);
@@ -2558,9 +2566,12 @@ fn try_prepare_gapless_next(
     let decoder_done = Arc::new(AtomicBool::new(false));
     let seek_coordinator = Arc::new(SeekCoordinator::new());
 
+    let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<f32>>(PACKET_CHANNEL_CAPACITY * 2);
     let decoder_handle = spawn_decoder_worker(
         decoder,
         tx,
+        recycle_tx.clone(),
+        recycle_rx,
         Arc::clone(&stop_decoder),
         Arc::clone(&decoder_done),
         Arc::clone(shared_error),
@@ -2595,7 +2606,8 @@ fn try_prepare_gapless_next(
         controller.shared_eq_handle(),
         controller.sample_tap(),
     )
-    .with_finished_flag(Arc::clone(&source_finished));
+    .with_finished_flag(Arc::clone(&source_finished))
+    .with_chunk_recycler(recycle_tx);
 
     if !controller.append_gapless_source(source) {
         join_decoder_worker(decoder_handle, &stop_decoder, Some(&seek_coordinator));
@@ -2926,9 +2938,12 @@ enum ChunkSendOutcome {
     Stopped,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_decoder_worker(
     mut decoder: FlacDecoder,
     tx: SyncSender<Vec<f32>>,
+    recycle_tx: SyncSender<Vec<f32>>,
+    recycle_rx: Receiver<Vec<f32>>,
     stop_decoder: Arc<AtomicBool>,
     mut decoder_done: Arc<AtomicBool>,
     shared_error: Arc<Mutex<Option<AudioError>>>,
@@ -2955,6 +2970,7 @@ fn spawn_decoder_worker(
                             landed_position,
                             rx: new_rx,
                             decoder_done: new_done,
+                            recycle_tx: Some(recycle_tx.clone()),
                         });
                         playback_shared.state_changed.notify_all();
                     }
@@ -2971,9 +2987,19 @@ fn spawn_decoder_worker(
             if let Some(sender) = active_tx.as_ref() {
                 match decoder.decode_next() {
                     Ok(Some(samples)) => {
+                        // Reuse returned chunk capacities so steady-state decoding
+                        // performs zero heap allocations per FLAC packet.
+                        let mut chunk = match recycle_rx.try_recv() {
+                            Ok(mut reused) => {
+                                reused.clear();
+                                reused
+                            }
+                            Err(_) => Vec::with_capacity(samples.len()),
+                        };
+                        chunk.extend_from_slice(samples);
                         match send_chunk_or_interrupt(
                             sender,
-                            samples.to_vec(),
+                            chunk,
                             &stop_decoder,
                             &seek_coordinator,
                             active_generation,
@@ -3097,6 +3123,7 @@ struct ChannelAudioSource {
     channel_cursor: usize,
     underrun_silence_remaining: usize,
     rx: Receiver<Vec<f32>>,
+    recycle_tx: Option<SyncSender<Vec<f32>>>,
     channels: ChannelCount,
     sample_rate: SampleRate,
     total_duration: Option<Duration>,
@@ -3132,6 +3159,7 @@ impl ChannelAudioSource {
             channel_cursor: 0,
             underrun_silence_remaining: 0,
             rx,
+            recycle_tx: None,
             channels,
             sample_rate,
             total_duration,
@@ -3147,6 +3175,11 @@ impl ChannelAudioSource {
 
     fn with_finished_flag(mut self, flag: Arc<AtomicBool>) -> Self {
         self.source_finished = flag;
+        self
+    }
+
+    fn with_chunk_recycler(mut self, recycle_tx: SyncSender<Vec<f32>>) -> Self {
+        self.recycle_tx = Some(recycle_tx);
         self
     }
 }
@@ -3193,8 +3226,14 @@ impl Iterator for ChannelAudioSource {
 
             match self.rx.try_recv() {
                 Ok(chunk) => {
-                    self.current_chunk = chunk;
+                    let mut previous = std::mem::replace(&mut self.current_chunk, chunk);
                     self.offset = 0;
+                    if previous.capacity() > 0
+                        && let Some(recycle_tx) = &self.recycle_tx
+                    {
+                        previous.clear();
+                        let _ = recycle_tx.try_send(previous);
+                    }
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.source_finished.store(true, Ordering::Release);
@@ -4239,5 +4278,52 @@ mod tests {
         assert_eq!(controller.replay_gain_config().mode, ReplayGainMode::Album);
         controller.cycle_replay_gain_mode();
         assert_eq!(controller.replay_gain_config().mode, ReplayGainMode::Off);
+    }
+
+    #[test]
+    fn channel_audio_source_recycles_chunk_capacities_for_zero_steady_state_allocations() {
+        let (tx, rx) = mpsc::sync_channel(4);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel(4);
+        let done = Arc::new(AtomicBool::new(false));
+        let channels = NonZeroU16::new(2).unwrap();
+        let rate = NonZeroU32::new(48_000).unwrap();
+
+        let mut initial = Vec::with_capacity(64);
+        initial.extend_from_slice(&[0.1, 0.2]);
+        let initial_ptr = initial.as_ptr();
+
+        let mut second = Vec::with_capacity(64);
+        second.extend_from_slice(&[0.3, 0.4]);
+        let second_ptr = second.as_ptr();
+
+        tx.send(second).unwrap();
+        tx.send(vec![0.5, 0.6]).unwrap();
+        drop(tx);
+        done.store(true, Ordering::Release);
+
+        let src = ChannelAudioSource::new(
+            initial,
+            rx,
+            channels,
+            rate,
+            None,
+            done,
+            Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            Arc::new(SharedEqualizerState::default()),
+            Arc::new(AudioSampleTap::new(false)),
+        )
+        .with_chunk_recycler(recycle_tx);
+
+        let collected: Vec<f32> = src.collect();
+        assert_eq!(collected, vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
+
+        let reused_1 = recycle_rx.try_recv().expect("first chunk recycled");
+        let reused_2 = recycle_rx.try_recv().expect("second chunk recycled");
+        assert!(reused_1.is_empty());
+        assert!(reused_2.is_empty());
+        assert_eq!(reused_1.as_ptr(), initial_ptr);
+        assert_eq!(reused_2.as_ptr(), second_ptr);
+        assert_eq!(reused_1.capacity(), 64);
+        assert_eq!(reused_2.capacity(), 64);
     }
 }

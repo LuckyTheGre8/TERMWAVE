@@ -111,26 +111,24 @@ pub fn index_scan_summary(
         }
     }
 
-    // Pre-read existing tracks so we can detect unchanged files, moves, and removals.
+    // Pre-read existing tracks so we can detect unchanged files, moves, and removals
+    // in a single pass without cloning every existing TrackRecord.
     db.with_transaction(|tx| {
         let existing_tracks = list_tracks_conn(tx)?;
-        let mut by_path: HashMap<String, TrackRecord> = existing_tracks
-            .iter()
-            .map(|t| (t.source_path.clone(), t.clone()))
-            .collect();
+        let mut by_path: HashMap<String, TrackRecord> =
+            HashMap::with_capacity(existing_tracks.len().min(unique_tracks.len()));
+        let mut missing_under_roots: Vec<TrackRecord> = Vec::new();
+        let track_missing = index_options.prune_missing || index_options.detect_moves;
 
-        // Identify missing tracks that live under the scanned roots.
-        let mut missing_under_roots: Vec<TrackRecord> = if index_options.prune_missing {
-            existing_tracks
-                .into_iter()
-                .filter(|t| {
-                    !seen_paths.contains(&t.source_path)
-                        && is_under_any_root(Path::new(&t.source_path), &normalized_roots)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        for track in existing_tracks {
+            if seen_paths.contains(&track.source_path) {
+                by_path.insert(track.source_path.clone(), track);
+            } else if track_missing
+                && is_under_any_root(Path::new(&track.source_path), &normalized_roots)
+            {
+                missing_under_roots.push(track);
+            }
+        }
 
         let mut summary = IndexSummary {
             duplicate_tracks_skipped,

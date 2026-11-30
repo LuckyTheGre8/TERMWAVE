@@ -1,8 +1,8 @@
 # Termwave Development Log & Feature Inventory
 
 **Last Updated:** 2026-12-01  
-**Current Roadmap Position:** Phase 50 / 57 (Stage 7: Reliability, Performance and Release)  
-**Latest Commit:** Phase 50 (`test: add end-to-end playback tests`)
+**Current Roadmap Position:** Phase 51 / 57 (Stage 7: Reliability, Performance and Release)  
+**Latest Commit:** Phase 51 (`perf: optimize audio processing`)
 
 ---
 
@@ -21,7 +21,7 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 ### Verification Baseline
 - `cargo fmt --check`: Passing
 - `cargo clippy --all-targets -- -D warnings`: 0 warnings
-- `cargo test`: **251 tests passing** (201 unit tests, 16 `flac_decoding` integration tests, 34 `playback_pipeline` integration tests)
+- `cargo test`: **255 tests passing** (204 unit tests, 16 `flac_decoding` integration tests, 35 `playback_pipeline` integration tests)
 - `cargo doc --no-deps`: Clean
 - `cargo build` & `cargo build --release`: Clean
 
@@ -107,7 +107,8 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 | Phase | Title | Commit | Key Deliverables & Features |
 |---|---|---|---|
 | **49** | Unit testing | `9134cf6` `test: expand audio engine test coverage` | Expanded unit test coverage across source handling (`source.rs`), file validation (`validation.rs`), metadata & artwork extraction (`metadata/mod.rs`, `metadata/artwork.rs`), queue history & reordering invariants (`queue.rs`), exhaustive 64-pair `PlaybackState` transition matrix & `PlaybackController` state/preference transitions (`audio/mod.rs`, `playback.rs`), and error variant coverage (`audio/mod.rs`, `error.rs`). |
-| **50** | Integration testing | `test: add end-to-end playback tests` | Added end-to-end integration tests in `tests/playback_pipeline.rs` covering all shipped FLAC configurations (`16/44.1`, `24/48`, `24/96`, `24/192`), unsupported/spoofed files, local library scan -> SQLite index -> queue navigation (`jump`, `enqueue`, `remove`, `previous`), mid-stream HTTP disconnect + `Range` recovery, WebDAV & unreachable SMB network preservation, and stalled-stream shutdown latency. |
+| **50** | Integration testing | `2542da0` `test: add end-to-end playback tests` | Added end-to-end integration tests in `tests/playback_pipeline.rs` covering all shipped FLAC configurations (`16/44.1`, `24/48`, `24/96`, `24/192`), unsupported/spoofed files, local library scan -> SQLite index -> queue navigation (`jump`, `enqueue`, `remove`, `previous`), mid-stream HTTP disconnect + `Range` recovery, WebDAV & unreachable SMB network preservation, and stalled-stream shutdown latency. |
+| **51** | Performance optimization | `perf: optimize audio processing` | Added non-blocking PCM chunk recycling between decoder worker and `ChannelAudioSource`, removed per-frame visualizer buffer `.clone()` + cached log bin bounds, buffered metadata/artwork I/O (`BufReader`), removed scanner `PathBuf` and indexer `TrackRecord` clones, cached `O(1)` browser album/artist counts, added viewport-windowed TUI list rendering and single `NowPlayingInfo` per frame, and verified load stability (`docs/PERFORMANCE.md`). |
 
 ---
 

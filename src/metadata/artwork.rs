@@ -400,10 +400,11 @@ pub fn extract_artwork(
     options: ArtworkExtractOptions,
 ) -> Result<Option<EmbeddedArtwork>, MetadataError> {
     let path = path.as_ref();
-    let mut file = File::open(path).map_err(|err| map_io_error(err, path))?;
-    check_flac_picture_block_sizes(&mut file, options.max_bytes)?;
+    let file = File::open(path).map_err(|err| map_io_error(err, path))?;
+    let mut reader = std::io::BufReader::with_capacity(16 * 1024, file);
+    check_flac_picture_block_sizes(&mut reader, options.max_bytes)?;
 
-    let tagged_file = Probe::new(file)
+    let tagged_file = Probe::new(reader)
         .guess_file_type()
         .map_err(|err| map_io_error(err, path))?
         .options(ParseOptions::new())

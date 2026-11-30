@@ -87,15 +87,12 @@ fn validate_path_syntax(path: &Path) -> Result<(), AudioError> {
     Ok(())
 }
 
-/// Detects the expected audio format from the file extension.
+/// Detects the expected audio format from the file extension without allocating.
 fn detect_format_by_extension(path: &Path) -> Result<AudioFormat, AudioError> {
-    let ext = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(str::to_ascii_lowercase);
+    let ext = path.extension().and_then(|value| value.to_str());
 
-    match ext.as_deref() {
-        Some("flac") => Ok(AudioFormat::Flac),
+    match ext {
+        Some(value) if value.eq_ignore_ascii_case("flac") => Ok(AudioFormat::Flac),
         Some(other) => Err(AudioError::UnsupportedFormat {
             path: path.to_path_buf(),
             reason: format!("extension '.{other}' is not supported (supported: .flac)"),

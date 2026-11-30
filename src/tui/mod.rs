@@ -1264,4 +1264,67 @@ mod tests {
         let compact_render = render_to_string(50, 14, &state);
         assert!(compact_render.contains("Library Overview"));
     }
+
+    #[test]
+    fn renders_large_library_and_queue_via_viewport_window_smoothly() {
+        use crate::library::{AlbumRecord, ArtistRecord, TrackRecord};
+
+        let mut state = TuiState::new();
+        state.terminal_size = (100, 24);
+        state.library.tracks = (0..5_000)
+            .map(|i| TrackRecord {
+                id: i + 1,
+                source_path: format!("music/artist_{}/track_{i:04}.flac", i % 500),
+                title: Some(format!("Track {i:04}")),
+                artist: Some(format!("Artist {}", i % 500)),
+                album: Some(format!("Album {}", i % 1000)),
+                album_artist: None,
+                artist_id: Some((i % 500) + 1),
+                album_id: Some((i % 1000) + 1),
+                genre: None,
+                duration_ms: Some(210_000),
+                codec: "FLAC".into(),
+                sample_rate: Some(44_100),
+                bit_depth: Some(16),
+                channels: Some(2),
+                file_size: 10_000_000,
+                track_number: Some(1),
+                disc_number: Some(1),
+                date_added: 0,
+                last_modified: None,
+            })
+            .collect();
+        state.library.albums = (0..1_000)
+            .map(|i| AlbumRecord {
+                id: i + 1,
+                name: format!("Album {i:04}"),
+                artist_id: Some((i % 500) + 1),
+                release_year: Some(2020),
+                artwork_ref: None,
+            })
+            .collect();
+        state.library.artists = (0..500)
+            .map(|i| ArtistRecord {
+                id: i + 1,
+                name: format!("Artist {i:04}"),
+            })
+            .collect();
+
+        // Jump halfway down 5,000 tracks and render across Library, Albums, and Artists
+        state.active_section = NavSection::Library;
+        state.library.page_down(NavSection::Library, 2_500);
+        let lib_frame = render_to_string(100, 24, &state);
+        assert!(lib_frame.contains("Track 2500"));
+        assert!(!lib_frame.contains("Track 0000"));
+
+        state.active_section = NavSection::Albums;
+        state.library.page_down(NavSection::Albums, 500);
+        let album_frame = render_to_string(100, 24, &state);
+        assert!(album_frame.contains("Album 0500"));
+
+        state.active_section = NavSection::Artists;
+        state.library.page_down(NavSection::Artists, 250);
+        let artist_frame = render_to_string(100, 24, &state);
+        assert!(artist_frame.contains("Artist 0250"));
+    }
 }

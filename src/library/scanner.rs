@@ -318,11 +318,12 @@ where
                 continue;
             }
 
+            let modified = metadata.modified().ok();
             summary.tracks.push(ScannedTrack {
-                path: path.to_path_buf(),
+                path: entry.into_path(),
                 format,
                 size_bytes,
-                modified: metadata.modified().ok(),
+                modified,
             });
             progress.discovered_tracks.fetch_add(1, Ordering::Relaxed);
         }
@@ -332,7 +333,7 @@ where
         }
     }
 
-    summary.tracks.sort_by(|a, b| a.path.cmp(&b.path));
+    summary.tracks.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     progress.finished.store(true, Ordering::Release);
     Ok(summary)
 }

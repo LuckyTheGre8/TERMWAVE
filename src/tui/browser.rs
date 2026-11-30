@@ -1,5 +1,6 @@
 //! Interactive music library browser state and database query integration.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::library::{
@@ -100,6 +101,8 @@ pub struct LibraryBrowser {
     artists_cursor: ListCursor,
     favorites_cursor: ListCursor,
     recent_cursor: ListCursor,
+    album_track_counts: HashMap<i64, usize>,
+    artist_track_counts: HashMap<i64, usize>,
 }
 
 impl LibraryBrowser {
@@ -110,6 +113,17 @@ impl LibraryBrowser {
         self.artists = db.list_artists()?;
         self.favorites = db.list_favorites()?;
         self.recently_played = db.recently_played_unique_tracks(50)?;
+
+        self.album_track_counts.clear();
+        self.artist_track_counts.clear();
+        for track in &self.tracks {
+            if let Some(album_id) = track.album_id {
+                *self.album_track_counts.entry(album_id).or_insert(0) += 1;
+            }
+            if let Some(artist_id) = track.artist_id {
+                *self.artist_track_counts.entry(artist_id).or_insert(0) += 1;
+            }
+        }
 
         self.tracks_cursor.clamp(self.tracks.len());
         self.albums_cursor.clamp(self.albums.len());
@@ -214,16 +228,26 @@ impl LibraryBrowser {
             .and_then(|i| self.artists.get(i))
     }
 
-    /// Counts how many indexed tracks belong to `album_id`.
+    /// Counts how many indexed tracks belong to `album_id` in O(1) after DB load.
     pub fn track_count_for_album(&self, album_id: i64) -> usize {
+        if !self.album_track_counts.is_empty() {
+            return self.album_track_counts.get(&album_id).copied().unwrap_or(0);
+        }
         self.tracks
             .iter()
             .filter(|t| t.album_id == Some(album_id))
             .count()
     }
 
-    /// Counts how many indexed tracks belong to `artist_id`.
+    /// Counts how many indexed tracks belong to `artist_id` in O(1) after DB load.
     pub fn track_count_for_artist(&self, artist_id: i64) -> usize {
+        if !self.artist_track_counts.is_empty() {
+            return self
+                .artist_track_counts
+                .get(&artist_id)
+                .copied()
+                .unwrap_or(0);
+        }
         self.tracks
             .iter()
             .filter(|t| t.artist_id == Some(artist_id))

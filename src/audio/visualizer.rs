@@ -206,6 +206,9 @@ pub struct SpectrumAnalyzer {
     sample_scratch: Vec<f32>,
     fft_buf: Vec<Complex32>,
     bands: Vec<f32>,
+    cached_sample_rate: u32,
+    cached_band_count: usize,
+    cached_bin_bounds: Vec<(usize, usize)>,
 }
 
 impl Default for SpectrumAnalyzer {
@@ -230,6 +233,9 @@ impl SpectrumAnalyzer {
             sample_scratch: vec![0.0; clean_fft],
             fft_buf: vec![Complex32::default(); clean_fft],
             bands: vec![0.0; clean_bands],
+            cached_sample_rate: 0,
+            cached_band_count: 0,
+            cached_bin_bounds: Vec::with_capacity(clean_bands),
         }
     }
 
@@ -243,7 +249,8 @@ impl SpectrumAnalyzer {
         self.bands.fill(0.0);
     }
 
-    /// Reads recent samples from `tap` and computes smoothed logarithmic frequency bands.
+    /// Reads recent samples from `tap` and computes smoothed logarithmic frequency bands
+    /// without allocating heap memory during steady-state frames.
     pub fn analyze_from_tap(&mut self, tap: &AudioSampleTap, config: &VisualizerConfig) -> &[f32] {
         if !config.enabled {
             self.clear();
@@ -251,8 +258,15 @@ impl SpectrumAnalyzer {
         }
         self.ensure_capacity(config.fft_size, config.band_count);
         let sample_rate = tap.read_recent(&mut self.sample_scratch[..self.fft_size]);
-        self.analyze_slice(
-            &self.sample_scratch.clone()[..self.fft_size],
+        Self::analyze_fields(
+            self.fft_size,
+            &self.hann_window,
+            &self.sample_scratch[..self.fft_size],
+            &mut self.fft_buf,
+            &mut self.bands,
+            &mut self.cached_sample_rate,
+            &mut self.cached_band_count,
+            &mut self.cached_bin_bounds,
             sample_rate,
             config.band_count,
             config.smoothing,
@@ -267,50 +281,69 @@ impl SpectrumAnalyzer {
         band_count: usize,
         smoothing: f32,
     ) -> &[f32] {
+        self.ensure_capacity(self.fft_size, band_count);
+        Self::analyze_fields(
+            self.fft_size,
+            &self.hann_window,
+            samples,
+            &mut self.fft_buf,
+            &mut self.bands,
+            &mut self.cached_sample_rate,
+            &mut self.cached_band_count,
+            &mut self.cached_bin_bounds,
+            sample_rate,
+            band_count,
+            smoothing,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn analyze_fields<'a>(
+        fft_size: usize,
+        hann_window: &[f32],
+        samples: &[f32],
+        fft_buf: &mut [Complex32],
+        bands: &'a mut Vec<f32>,
+        cached_sample_rate: &mut u32,
+        cached_band_count: &mut usize,
+        cached_bin_bounds: &mut Vec<(usize, usize)>,
+        sample_rate: u32,
+        band_count: usize,
+        smoothing: f32,
+    ) -> &'a [f32] {
         let target_bands = band_count.clamp(MIN_BAND_COUNT, MAX_BAND_COUNT);
-        if self.bands.len() != target_bands {
-            self.bands.resize(target_bands, 0.0);
+        if bands.len() != target_bands {
+            bands.resize(target_bands, 0.0);
         }
 
-        let n = self.fft_size;
         if samples.is_empty() || sample_rate == 0 {
-            self.bands.fill(0.0);
-            return &self.bands;
+            bands.fill(0.0);
+            return bands;
         }
 
-        for i in 0..n {
+        for i in 0..fft_size {
             let s = samples.get(i).copied().unwrap_or(0.0);
             let clean = if s.is_finite() { s } else { 0.0 };
-            self.fft_buf[i] = Complex32 {
-                re: clean * self.hann_window[i],
+            fft_buf[i] = Complex32 {
+                re: clean * hann_window[i],
                 im: 0.0,
             };
         }
 
-        fft_radix2(&mut self.fft_buf);
+        fft_radix2(fft_buf);
 
-        let nyquist = (sample_rate as f32) * 0.5;
-        let min_hz = 25.0_f32.min(nyquist * 0.5);
-        let max_hz = 16_000.0_f32.min(nyquist);
-        let half_bins = n / 2;
+        if *cached_sample_rate != sample_rate || *cached_band_count != target_bands {
+            compute_bin_bounds(fft_size, sample_rate, target_bands, cached_bin_bounds);
+            *cached_sample_rate = sample_rate;
+            *cached_band_count = target_bands;
+        }
+
         let smooth = smoothing.clamp(0.0, 0.95);
-        let scale_norm = (n as f32) * 0.25;
+        let scale_norm = (fft_size as f32) * 0.25;
 
-        for (band_idx, band_out) in self.bands.iter_mut().enumerate() {
-            let t0 = band_idx as f32 / target_bands as f32;
-            let t1 = (band_idx + 1) as f32 / target_bands as f32;
-            let f_lo = min_hz * (max_hz / min_hz).powf(t0);
-            let f_hi = min_hz * (max_hz / min_hz).powf(t1);
-
-            let bin_lo = ((f_lo * n as f32) / sample_rate as f32)
-                .floor()
-                .clamp(1.0, (half_bins - 1) as f32) as usize;
-            let bin_hi = ((f_hi * n as f32) / sample_rate as f32)
-                .ceil()
-                .clamp(bin_lo as f32, (half_bins - 1) as f32) as usize;
-
+        for (band_out, &(bin_lo, bin_hi)) in bands.iter_mut().zip(cached_bin_bounds.iter()) {
             let mut peak = 0.0_f32;
-            for &c in &self.fft_buf[bin_lo..=bin_hi] {
+            for &c in &fft_buf[bin_lo..=bin_hi] {
                 let mag = c.norm() / scale_norm;
                 if mag > peak {
                     peak = mag;
@@ -327,7 +360,7 @@ impl SpectrumAnalyzer {
             *band_out = (*band_out * smooth) + (normalized * (1.0 - smooth));
         }
 
-        &self.bands
+        bands
     }
 
     fn ensure_capacity(&mut self, fft_size: usize, band_count: usize) {
@@ -342,11 +375,42 @@ impl SpectrumAnalyzer {
             self.hann_window = build_hann_window(clean_fft);
             self.sample_scratch.resize(clean_fft, 0.0);
             self.fft_buf.resize(clean_fft, Complex32::default());
+            self.cached_sample_rate = 0;
+            self.cached_band_count = 0;
         }
         let clean_bands = band_count.clamp(MIN_BAND_COUNT, MAX_BAND_COUNT);
         if self.bands.len() != clean_bands {
             self.bands.resize(clean_bands, 0.0);
         }
+    }
+}
+
+fn compute_bin_bounds(
+    fft_size: usize,
+    sample_rate: u32,
+    target_bands: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    out.clear();
+    let nyquist = (sample_rate as f32) * 0.5;
+    let min_hz = 25.0_f32.min(nyquist * 0.5);
+    let max_hz = 16_000.0_f32.min(nyquist);
+    let ratio = max_hz / min_hz;
+    let half_bins = fft_size / 2;
+
+    for band_idx in 0..target_bands {
+        let t0 = band_idx as f32 / target_bands as f32;
+        let t1 = (band_idx + 1) as f32 / target_bands as f32;
+        let f_lo = min_hz * ratio.powf(t0);
+        let f_hi = min_hz * ratio.powf(t1);
+
+        let bin_lo = ((f_lo * fft_size as f32) / sample_rate as f32)
+            .floor()
+            .clamp(1.0, (half_bins - 1) as f32) as usize;
+        let bin_hi = ((f_hi * fft_size as f32) / sample_rate as f32)
+            .ceil()
+            .clamp(bin_lo as f32, (half_bins - 1) as f32) as usize;
+        out.push((bin_lo, bin_hi));
     }
 }
 
@@ -521,5 +585,43 @@ mod tests {
             .validated()
             .is_err()
         );
+    }
+
+    #[test]
+    fn analyzer_caches_bin_bounds_and_reuses_buffers_without_reallocation() {
+        let tap = AudioSampleTap::new(true);
+        tap.set_sample_rate(48_000);
+        for i in 0..2048 {
+            tap.push_sample((2.0 * PI * 440.0 * i as f32 / 48_000.0).sin() * 0.5);
+        }
+
+        let cfg = VisualizerConfig {
+            enabled: true,
+            band_count: 24,
+            fft_size: 1024,
+            smoothing: 0.4,
+            style: VisualizerStyle::Bars,
+        };
+
+        let mut analyzer = SpectrumAnalyzer::new(cfg.fft_size, cfg.band_count);
+        assert_eq!(analyzer.analyze_from_tap(&tap, &cfg).len(), 24);
+        let scratch_ptr = analyzer.sample_scratch.as_ptr();
+        let fft_ptr = analyzer.fft_buf.as_ptr();
+        let bands_ptr = analyzer.bands.as_ptr();
+        let bounds_ptr = analyzer.cached_bin_bounds.as_ptr();
+        assert_eq!(analyzer.cached_sample_rate, 48_000);
+        assert_eq!(analyzer.cached_band_count, 24);
+        assert_eq!(analyzer.cached_bin_bounds.len(), 24);
+
+        for _ in 0..200 {
+            let out = analyzer.analyze_from_tap(&tap, &cfg);
+            assert_eq!(out.len(), 24);
+        }
+
+        // Underlying heap buffers remain identical across hundreds of frames (0 steady-state allocs).
+        assert_eq!(analyzer.sample_scratch.as_ptr(), scratch_ptr);
+        assert_eq!(analyzer.fft_buf.as_ptr(), fft_ptr);
+        assert_eq!(analyzer.bands.as_ptr(), bands_ptr);
+        assert_eq!(analyzer.cached_bin_bounds.as_ptr(), bounds_ptr);
     }
 }

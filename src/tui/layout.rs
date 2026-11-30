@@ -1,5 +1,6 @@
 //! Responsive terminal dashboard layout and region rendering.
 
+use std::ops::Range;
 use std::path::Path;
 
 use ratatui::Frame;
@@ -8,8 +9,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, LineGauge, List, ListItem, ListState, Paragraph};
 
-use super::TuiState;
 use super::keymap::DOCUMENTED_SHORTCUTS;
+use super::{NowPlayingInfo, TuiState};
 
 /// Primary navigation sections displayed in the sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -175,25 +176,46 @@ impl DashboardLayout {
     }
 }
 
+/// Computes the visible index window `(range, adjusted_selection)` for a scrollable list.
+fn visible_list_window(
+    total: usize,
+    selected: Option<usize>,
+    viewport_rows: usize,
+) -> (Range<usize>, Option<usize>) {
+    if total == 0 {
+        return (0..0, None);
+    }
+    if viewport_rows == 0 || total <= viewport_rows {
+        return (0..total, selected);
+    }
+    let clamped_sel = selected.unwrap_or(0).min(total - 1);
+    let half = viewport_rows / 2;
+    let max_start = total - viewport_rows;
+    let start = clamped_sel.saturating_sub(half).min(max_start);
+    let end = (start + viewport_rows).min(total);
+    let adjusted_sel = selected.map(|sel| sel.min(total - 1).saturating_sub(start));
+    (start..end, adjusted_sel)
+}
+
 /// Renders the complete Termwave dashboard layout into `frame`.
 pub fn render_dashboard(frame: &mut Frame, state: &TuiState) {
     let area = frame.area();
     let layout = DashboardLayout::compute(area);
+    let np = state.now_playing();
 
-    render_header(frame, layout.header, state);
+    render_header(frame, layout.header, state, &np);
     if let Some(sidebar_rect) = layout.sidebar {
         render_sidebar(frame, sidebar_rect, state);
     }
-    render_main_content(frame, layout.main_content, state);
-    render_playback_bar(frame, layout.playback_bar, state);
+    render_main_content(frame, layout.main_content, state, &np);
+    render_playback_bar(frame, layout.playback_bar, state, &np);
 
     if state.show_help {
         render_help_overlay(frame, area);
     }
 }
 
-fn render_header(frame: &mut Frame, area: Rect, state: &TuiState) {
-    let np = state.now_playing();
+fn render_header(frame: &mut Frame, area: Rect, state: &TuiState, np: &NowPlayingInfo) {
     let status_text = format!(
         "v{}  |  {}  |  {}  |  {}x{}",
         env!("CARGO_PKG_VERSION"),
@@ -257,9 +279,10 @@ fn render_sidebar(frame: &mut Frame, area: Rect, state: &TuiState) {
     frame.render_widget(list, area);
 }
 
-fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
+fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState, np: &NowPlayingInfo) {
     let is_focused = state.focus == FocusRegion::MainContent;
     let border_style = region_border_style(is_focused, &state.theme);
+    let viewport_rows = usize::from(area.height.saturating_sub(2)).max(1);
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -278,9 +301,10 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
                 );
                 return;
             }
-            let items: Vec<ListItem> = state
-                .library
-                .tracks
+            let selected = state.library.selected_index(NavSection::Library);
+            let (window, win_selected) =
+                visible_list_window(state.library.tracks.len(), selected, viewport_rows);
+            let items: Vec<ListItem> = state.library.tracks[window]
                 .iter()
                 .map(|track| {
                     let title = track_display_title(track.title.as_deref(), &track.source_path);
@@ -296,14 +320,7 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
                     ]))
                 })
                 .collect();
-            render_selectable_list(
-                frame,
-                area,
-                block,
-                items,
-                state.library.selected_index(NavSection::Library),
-                is_focused,
-            );
+            render_selectable_list(frame, area, block, items, win_selected, is_focused);
         }
         NavSection::Albums => {
             if state.library.albums.is_empty() {
@@ -316,9 +333,10 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
                 );
                 return;
             }
-            let items: Vec<ListItem> = state
-                .library
-                .albums
+            let selected = state.library.selected_index(NavSection::Albums);
+            let (window, win_selected) =
+                visible_list_window(state.library.albums.len(), selected, viewport_rows);
+            let items: Vec<ListItem> = state.library.albums[window]
                 .iter()
                 .map(|album| {
                     let year = album
@@ -326,7 +344,7 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
                         .map_or_else(String::new, |y| format!(" ({y})"));
                     let count = state.library.track_count_for_album(album.id);
                     ListItem::new(Line::from(vec![
-                        Span::styled(album.name.clone(), Style::default().fg(Color::White)),
+                        Span::styled(album.name.as_str(), Style::default().fg(Color::White)),
                         Span::styled(
                             format!("{year}  —  {count} track(s)"),
                             Style::default().fg(Color::Gray),
@@ -334,14 +352,7 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
                     ]))
                 })
                 .collect();
-            render_selectable_list(
-                frame,
-                area,
-                block,
-                items,
-                state.library.selected_index(NavSection::Albums),
-                is_focused,
-            );
+            render_selectable_list(frame, area, block, items, win_selected, is_focused);
         }
         NavSection::Artists => {
             if state.library.artists.is_empty() {
@@ -354,14 +365,15 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
                 );
                 return;
             }
-            let items: Vec<ListItem> = state
-                .library
-                .artists
+            let selected = state.library.selected_index(NavSection::Artists);
+            let (window, win_selected) =
+                visible_list_window(state.library.artists.len(), selected, viewport_rows);
+            let items: Vec<ListItem> = state.library.artists[window]
                 .iter()
                 .map(|artist| {
                     let count = state.library.track_count_for_artist(artist.id);
                     ListItem::new(Line::from(vec![
-                        Span::styled(artist.name.clone(), Style::default().fg(Color::White)),
+                        Span::styled(artist.name.as_str(), Style::default().fg(Color::White)),
                         Span::styled(
                             format!("  —  {count} track(s)"),
                             Style::default().fg(Color::Gray),
@@ -369,14 +381,7 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
                     ]))
                 })
                 .collect();
-            render_selectable_list(
-                frame,
-                area,
-                block,
-                items,
-                state.library.selected_index(NavSection::Artists),
-                is_focused,
-            );
+            render_selectable_list(frame, area, block, items, win_selected, is_focused);
         }
         NavSection::Favorites => {
             if state.library.favorites.is_empty() {
@@ -389,9 +394,10 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
                 );
                 return;
             }
-            let items: Vec<ListItem> = state
-                .library
-                .favorites
+            let selected = state.library.selected_index(NavSection::Favorites);
+            let (window, win_selected) =
+                visible_list_window(state.library.favorites.len(), selected, viewport_rows);
+            let items: Vec<ListItem> = state.library.favorites[window]
                 .iter()
                 .map(|fav| {
                     let title =
@@ -408,14 +414,7 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
                     ]))
                 })
                 .collect();
-            render_selectable_list(
-                frame,
-                area,
-                block,
-                items,
-                state.library.selected_index(NavSection::Favorites),
-                is_focused,
-            );
+            render_selectable_list(frame, area, block, items, win_selected, is_focused);
         }
         NavSection::RecentlyPlayed => {
             if state.library.recently_played.is_empty() {
@@ -428,9 +427,10 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
                 );
                 return;
             }
-            let items: Vec<ListItem> = state
-                .library
-                .recently_played
+            let selected = state.library.selected_index(NavSection::RecentlyPlayed);
+            let (window, win_selected) =
+                visible_list_window(state.library.recently_played.len(), selected, viewport_rows);
+            let items: Vec<ListItem> = state.library.recently_played[window]
                 .iter()
                 .map(|entry| {
                     let title =
@@ -446,14 +446,7 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
                     ]))
                 })
                 .collect();
-            render_selectable_list(
-                frame,
-                area,
-                block,
-                items,
-                state.library.selected_index(NavSection::RecentlyPlayed),
-                is_focused,
-            );
+            render_selectable_list(frame, area, block, items, win_selected, is_focused);
         }
         NavSection::Queue => {
             if state.queue.is_empty() {
@@ -468,12 +461,15 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
             }
 
             let current = state.queue.current_index;
-            let items: Vec<ListItem> = state
-                .queue
-                .tracks
+            let selected = state.selected_queue_index();
+            let (window, win_selected) =
+                visible_list_window(state.queue.tracks.len(), selected, viewport_rows);
+            let window_start = window.start;
+            let items: Vec<ListItem> = state.queue.tracks[window]
                 .iter()
                 .enumerate()
-                .map(|(index, path)| {
+                .map(|(local_idx, path)| {
+                    let index = window_start + local_idx;
                     let is_current = current == Some(index);
                     let marker = if is_current { "> " } else { "  " };
                     let name = Path::new(path)
@@ -502,17 +498,9 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
                 })
                 .collect();
 
-            render_selectable_list(
-                frame,
-                area,
-                block,
-                items,
-                state.selected_queue_index(),
-                is_focused,
-            );
+            render_selectable_list(frame, area, block, items, win_selected, is_focused);
         }
         NavSection::Home => {
-            let np = state.now_playing();
             let mut lines = vec![
                 Line::from(Span::styled(
                     "Library Overview",
@@ -541,7 +529,7 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
                             .fg(np.state_color)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(np.title, Style::default().fg(Color::White)),
+                    Span::styled(np.title.as_str(), Style::default().fg(Color::White)),
                 ]),
             ];
             if np.has_track {
@@ -665,9 +653,13 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
                 return;
             }
 
-            let items: Vec<ListItem> = state
-                .search
-                .items
+            let results_viewport = usize::from(chunks[1].height).max(1);
+            let (window, win_selected) = visible_list_window(
+                state.search.items.len(),
+                state.search.selected_index(),
+                results_viewport,
+            );
+            let items: Vec<ListItem> = state.search.items[window]
                 .iter()
                 .map(|item| {
                     let badge = format!("[{}] ", item.category_label());
@@ -700,7 +692,7 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
                 chunks[1],
                 results_block,
                 items,
-                state.search.selected_index(),
+                win_selected,
                 is_focused,
             );
         }
@@ -891,10 +883,9 @@ fn format_duration_ms(duration_ms: Option<u64>) -> String {
     format!("{mins:02}:{secs:02}")
 }
 
-fn render_playback_bar(frame: &mut Frame, area: Rect, state: &TuiState) {
+fn render_playback_bar(frame: &mut Frame, area: Rect, state: &TuiState, np: &NowPlayingInfo) {
     let is_focused = state.focus == FocusRegion::PlaybackBar;
     let border_style = region_border_style(is_focused, &state.theme);
-    let np = state.now_playing();
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -916,7 +907,7 @@ fn render_playback_bar(frame: &mut Frame, area: Rect, state: &TuiState) {
         ),
         Span::raw("  |  "),
         Span::styled(
-            np.title,
+            np.title.as_str(),
             Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
@@ -929,14 +920,14 @@ fn render_playback_bar(frame: &mut Frame, area: Rect, state: &TuiState) {
             Style::default().fg(Color::Gray),
         ));
     }
-    if let Some(queue) = np.queue_label {
+    if let Some(queue) = np.queue_label.as_deref() {
         top_spans.push(Span::styled(
             format!("  {queue}"),
             Style::default().fg(Color::Cyan),
         ));
     }
 
-    let bottom_line = if let Some(err) = np.last_error {
+    let bottom_line = if let Some(err) = np.last_error.as_deref() {
         Line::from(Span::styled(
             format!("Error: {err}"),
             Style::default().fg(Color::Red),
@@ -988,7 +979,7 @@ fn render_playback_bar(frame: &mut Frame, area: Rect, state: &TuiState) {
             .split(rows[1]);
 
         frame.render_widget(
-            Paragraph::new(np.elapsed_label).style(Style::default().fg(Color::Cyan)),
+            Paragraph::new(np.elapsed_label.as_str()).style(Style::default().fg(Color::Cyan)),
             progress_cols[0],
         );
         let gauge = LineGauge::default()
@@ -998,7 +989,7 @@ fn render_playback_bar(frame: &mut Frame, area: Rect, state: &TuiState) {
             .ratio(np.progress_ratio);
         frame.render_widget(gauge, progress_cols[1]);
         frame.render_widget(
-            Paragraph::new(np.total_label)
+            Paragraph::new(np.total_label.as_str())
                 .alignment(Alignment::Right)
                 .style(Style::default().fg(Color::Gray)),
             progress_cols[2],
