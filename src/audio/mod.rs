@@ -29,8 +29,8 @@ pub use buffer::{
     StreamBufferConfig, StreamBufferConsumer, StreamBufferProducer,
 };
 pub use decoder::{
-    AudioStreamInfo, DEFAULT_SEEK_STEP, FlacDecoder, SeekCapabilities, estimate_bitrate_kbps,
-    format_channel_configuration, format_file_size, format_sample_rate_khz,
+    AudioStreamInfo, DEFAULT_SEEK_STEP, FlacDecoder, MetadataAvailability, SeekCapabilities,
+    estimate_bitrate_kbps, format_channel_configuration, format_file_size, format_sample_rate_khz,
 };
 pub use equalizer::{
     EQ_BAND_COUNT, EQ_BAND_FREQUENCIES_HZ, EQ_BAND_LABELS, EqualizerConfig, EqualizerPreset,
@@ -47,8 +47,8 @@ pub use output::{
 };
 pub use playback::{
     PlaybackController, PlaybackEvent, PlaybackSnapshot, PlaybackSummary, PlaybackTrackInfo,
-    PreloadedTrack, QueueSnapshot, play_local_flac, play_local_flac_with_controller,
-    play_local_playlist, play_local_playlist_with_controller,
+    PreloadedTrack, QueueSnapshot, play_http_flac, play_http_flac_with_controller, play_local_flac,
+    play_local_flac_with_controller, play_local_playlist, play_local_playlist_with_controller,
 };
 pub use queue::TrackQueue;
 pub use replay_gain::{

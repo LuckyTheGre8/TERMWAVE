@@ -12,9 +12,11 @@ use symphonia::core::codecs::{CODEC_TYPE_FLAC, CodecParameters, Decoder, Decoder
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::meta::{MetadataOptions, MetadataRevision, StandardTagKey};
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
+
+use crate::metadata::{ReplayGainMetadata, TrackMetadata};
 
 use super::AudioError;
 use super::source::{AudioSource, LocalFileSource};
@@ -35,6 +37,24 @@ pub struct SeekCapabilities {
     pub is_seekable: bool,
     /// Total stream duration, if known.
     pub duration: Option<Duration>,
+}
+
+/// Availability status of metadata extracted from a decoded audio stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MetadataAvailability {
+    /// Whether technical stream properties (sample rate, channels, codec) are present.
+    pub has_stream_properties: bool,
+    /// Whether stream duration is known from the container header.
+    pub has_duration: bool,
+    /// Whether descriptive tags (title, artist, album, or genre) were found in the stream.
+    pub has_tags: bool,
+}
+
+impl MetadataAvailability {
+    /// Returns `true` when stream properties, duration, and descriptive tags are all available.
+    pub fn is_complete(self) -> bool {
+        self.has_stream_properties && self.has_duration && self.has_tags
+    }
 }
 
 /// Technical properties reported by the decoded source audio stream.
@@ -203,6 +223,7 @@ pub struct FlacDecoder {
     track_id: u32,
     extension_hint: Option<String>,
     info: AudioStreamInfo,
+    stream_metadata: TrackMetadata,
     sample_buf: Option<SampleBuffer<f32>>,
     decoded_frames: u64,
     pending_skip_frames: u64,
@@ -239,7 +260,7 @@ impl FlacDecoder {
             hint.with_extension("flac");
         }
 
-        let probed = symphonia::default::get_probe()
+        let mut probed = symphonia::default::get_probe()
             .format(
                 &hint,
                 mss,
@@ -248,7 +269,7 @@ impl FlacDecoder {
             )
             .map_err(map_probe_error)?;
 
-        let format = probed.format;
+        let mut format = probed.format;
         let track = select_flac_track(&*format)?;
         let track_id = track.id;
         let mut info = extract_stream_info(&track.codec_params)?;
@@ -258,12 +279,26 @@ impl FlacDecoder {
             .make(&track.codec_params, &DecoderOptions::default())
             .map_err(map_decode_error)?;
 
+        let mut stream_metadata = TrackMetadata {
+            duration: info.duration,
+            sample_rate: Some(info.sample_rate),
+            bits_per_sample: info.bits_per_sample,
+            channels: Some(info.channels),
+            ..TrackMetadata::default()
+        };
+        if let Some(rev) = format.metadata().current() {
+            apply_symphonia_metadata(&mut stream_metadata, rev);
+        } else if let Some(rev) = probed.metadata.get().as_ref().and_then(|m| m.current()) {
+            apply_symphonia_metadata(&mut stream_metadata, rev);
+        }
+
         Ok(Self {
             format: Some(format),
             decoder,
             track_id,
             extension_hint: extension_hint.map(str::to_owned),
             info,
+            stream_metadata,
             sample_buf: None,
             decoded_frames: 0,
             pending_skip_frames: 0,
@@ -306,6 +341,23 @@ impl FlacDecoder {
     /// Returns technical properties of the source FLAC stream.
     pub fn stream_info(&self) -> &AudioStreamInfo {
         &self.info
+    }
+
+    /// Returns track metadata extracted directly from the decoded stream headers.
+    pub fn metadata(&self) -> &TrackMetadata {
+        &self.stream_metadata
+    }
+
+    /// Reports which metadata categories are available on this stream.
+    pub fn metadata_availability(&self) -> MetadataAvailability {
+        MetadataAvailability {
+            has_stream_properties: self.info.sample_rate > 0 && self.info.channels > 0,
+            has_duration: self.info.duration.is_some(),
+            has_tags: self.stream_metadata.title.is_some()
+                || self.stream_metadata.artist.is_some()
+                || self.stream_metadata.album.is_some()
+                || self.stream_metadata.genre.is_some(),
+        }
     }
 
     /// Returns explicit seeking capabilities for this stream.
@@ -642,6 +694,95 @@ fn map_seek_error(err: SymphoniaError) -> AudioError {
         SymphoniaError::IoError(io_err) => AudioError::Io(io_err),
         other => AudioError::SeekError(format!("seek failure: {other}")),
     }
+}
+
+fn apply_symphonia_metadata(meta: &mut TrackMetadata, rev: &MetadataRevision) {
+    let mut rg = ReplayGainMetadata::default();
+    for tag in rev.tags() {
+        let value_str = tag.value.to_string();
+        let trimmed = value_str.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match tag.std_key {
+            Some(StandardTagKey::TrackTitle) if meta.title.is_none() => {
+                meta.title = Some(trimmed.to_string());
+            }
+            Some(StandardTagKey::Artist) if meta.artist.is_none() => {
+                meta.artist = Some(trimmed.to_string());
+            }
+            Some(StandardTagKey::Album) if meta.album.is_none() => {
+                meta.album = Some(trimmed.to_string());
+            }
+            Some(StandardTagKey::AlbumArtist) if meta.album_artist.is_none() => {
+                meta.album_artist = Some(trimmed.to_string());
+            }
+            Some(StandardTagKey::TrackNumber) if meta.track_number.is_none() => {
+                if let Some((n, total)) = parse_fraction_u32(trimmed) {
+                    meta.track_number = Some(n);
+                    if meta.track_total.is_none() {
+                        meta.track_total = total;
+                    }
+                }
+            }
+            Some(StandardTagKey::TrackTotal) if meta.track_total.is_none() => {
+                meta.track_total = trimmed.parse::<u32>().ok().filter(|&n| n > 0);
+            }
+            Some(StandardTagKey::DiscNumber) if meta.disc_number.is_none() => {
+                if let Some((n, total)) = parse_fraction_u32(trimmed) {
+                    meta.disc_number = Some(n);
+                    if meta.disc_total.is_none() {
+                        meta.disc_total = total;
+                    }
+                }
+            }
+            Some(StandardTagKey::DiscTotal) if meta.disc_total.is_none() => {
+                meta.disc_total = trimmed.parse::<u32>().ok().filter(|&n| n > 0);
+            }
+            Some(StandardTagKey::Genre) if meta.genre.is_none() => {
+                meta.genre = Some(trimmed.to_string());
+            }
+            Some(StandardTagKey::Date) if meta.date.is_none() => {
+                meta.date = Some(trimmed.to_string());
+                if meta.year.is_none() {
+                    meta.year = trimmed.get(..4).and_then(|y| y.parse::<u32>().ok());
+                }
+            }
+            Some(StandardTagKey::ReplayGainTrackGain) if rg.track_gain_db.is_none() => {
+                rg.track_gain_db = parse_replay_gain_db(trimmed);
+            }
+            Some(StandardTagKey::ReplayGainTrackPeak) if rg.track_peak.is_none() => {
+                rg.track_peak = trimmed.parse::<f32>().ok().filter(|v| v.is_finite());
+            }
+            Some(StandardTagKey::ReplayGainAlbumGain) if rg.album_gain_db.is_none() => {
+                rg.album_gain_db = parse_replay_gain_db(trimmed);
+            }
+            Some(StandardTagKey::ReplayGainAlbumPeak) if rg.album_peak.is_none() => {
+                rg.album_peak = trimmed.parse::<f32>().ok().filter(|v| v.is_finite());
+            }
+            _ => {}
+        }
+    }
+    if !rg.is_empty() {
+        meta.replay_gain = Some(rg);
+    }
+}
+
+fn parse_fraction_u32(raw: &str) -> Option<(u32, Option<u32>)> {
+    let (head, tail) = match raw.split_once('/') {
+        Some((h, t)) => (h.trim(), Some(t.trim())),
+        None => (raw.trim(), None),
+    };
+    let num = head.parse::<u32>().ok().filter(|&n| n > 0)?;
+    let total = tail.and_then(|t| t.parse::<u32>().ok().filter(|&n| n > 0));
+    Some((num, total))
+}
+
+fn parse_replay_gain_db(raw: &str) -> Option<f32> {
+    let cleaned = raw
+        .trim()
+        .trim_end_matches(|c: char| c.is_ascii_alphabetic() || c.is_whitespace());
+    cleaned.parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
 fn map_probe_error(err: SymphoniaError) -> AudioError {

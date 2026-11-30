@@ -8,9 +8,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use termwave::audio::{
-    AudioError, LocalFileSource, PlaybackController, PlaybackEvent, PlaybackState, PreloadedTrack,
-    SourceKind, play_local_flac, play_local_flac_with_controller, play_local_playlist,
-    play_local_playlist_with_controller,
+    AudioError, HttpClientConfig, LocalFileSource, MIN_STREAM_BUFFER_BYTES, PlaybackController,
+    PlaybackEvent, PlaybackState, PreloadedTrack, SourceKind, StreamBufferConfig,
+    play_http_flac_with_controller, play_local_flac, play_local_flac_with_controller,
+    play_local_playlist, play_local_playlist_with_controller,
 };
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -1296,4 +1297,60 @@ fn propagates_source_descriptor_and_preloads_from_local_source() {
         assert!(is_local);
         assert_eq!(source_id, fixture.to_string_lossy());
     }
+}
+
+#[test]
+fn plays_remote_http_flac_stream_with_controller() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let flac_bytes = fs::read(fixture_path("sine_16bit_44100_stereo.flac")).expect("read fixture");
+    let total_len = flac_bytes.len();
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock HTTP port");
+    let addr = listener.local_addr().unwrap();
+
+    let server = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req_buf = [0_u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {total_len}\r\nContent-Type: audio/flac\r\nicy-name: Remote FLAC Test\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&flac_bytes);
+            let _ = stream.flush();
+        }
+    });
+
+    let cfg = HttpClientConfig::default().with_buffer_config(StreamBufferConfig {
+        capacity_bytes: MIN_STREAM_BUFFER_BYTES,
+        prebuffer_bytes: 1024,
+        read_chunk_size: 1024,
+        underrun_timeout_ms: 3_000,
+    });
+    let controller = PlaybackController::new();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut loaded_track = None;
+    let url = format!("http://{addr}/remote.flac");
+
+    match play_http_flac_with_controller(&url, cfg, controller, shutdown, |event| {
+        if let PlaybackEvent::TrackLoaded(info) = event {
+            loaded_track = Some(info);
+        }
+    }) {
+        Ok(summary) => {
+            assert_eq!(summary.final_state, PlaybackState::Ended);
+            assert_eq!(summary.stream.sample_rate, 44_100);
+            let info = loaded_track.expect("TrackLoaded must be emitted");
+            assert_eq!(info.source.kind, SourceKind::HttpStream);
+            assert!(!info.is_local());
+            assert!(!info.source.is_seekable());
+            assert_eq!(info.metadata.title.as_deref(), Some("Remote FLAC Test"));
+        }
+        Err(AudioError::NoOutputDevice) => {}
+        Err(other) => panic!("unexpected remote playback error: {other}"),
+    }
+
+    server.join().unwrap();
 }

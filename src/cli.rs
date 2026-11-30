@@ -430,29 +430,48 @@ fn execute_play(
     println!("{}", app_banner());
     let observer = controller.clone();
     let mut hint_printed = false;
-    let summary = crate::audio::play_local_playlist_with_controller(
-        &args.files,
-        controller,
-        shutdown,
-        |event| match event {
-            PlaybackEvent::StateChanged(state) => {
-                println!("Status:  {state}");
-            }
-            PlaybackEvent::TrackLoaded(info) => {
-                print_track_info(
-                    &info,
-                    observer.current_track_index(),
-                    observer.track_count(),
+    let is_single_http_url = args.files.len() == 1
+        && args.files[0].to_str().is_some_and(|s| {
+            let lower = s.trim().to_ascii_lowercase();
+            lower.starts_with("http://") || lower.starts_with("https://")
+        });
+
+    let mut handle_event = |event: PlaybackEvent| match event {
+        PlaybackEvent::StateChanged(state) => {
+            println!("Status:  {state}");
+        }
+        PlaybackEvent::TrackLoaded(info) => {
+            print_track_info(
+                &info,
+                observer.current_track_index(),
+                observer.track_count(),
+            );
+            if show_controls_hint && !hint_printed {
+                hint_printed = true;
+                println!(
+                    "Controls: Enter/'toggle' pause, 'n'/'p' track, 'f'/'b'/'seek <t>' seek, '+'/'-'/'m' vol, 'status', 's' stop, Ctrl+C"
                 );
-                if show_controls_hint && !hint_printed {
-                    hint_printed = true;
-                    println!(
-                        "Controls: Enter/'toggle' pause, 'n'/'p' track, 'f'/'b'/'seek <t>' seek, '+'/'-'/'m' vol, 'status', 's' stop, Ctrl+C"
-                    );
-                }
             }
-        },
-    )?;
+        }
+    };
+
+    let summary = if is_single_http_url {
+        let url = args.files[0].to_string_lossy();
+        crate::audio::play_http_flac_with_controller(
+            url.trim(),
+            crate::audio::HttpClientConfig::default(),
+            controller,
+            shutdown,
+            &mut handle_event,
+        )?
+    } else {
+        crate::audio::play_local_playlist_with_controller(
+            &args.files,
+            controller,
+            shutdown,
+            &mut handle_event,
+        )?
+    };
 
     if summary.final_state == PlaybackState::Stopped {
         println!(

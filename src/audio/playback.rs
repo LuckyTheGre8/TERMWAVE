@@ -16,11 +16,11 @@ use std::time::{Duration, Instant};
 use rodio::{ChannelCount, Player, SampleRate, Source};
 
 use super::{
-    AudioError, AudioOutput, AudioSampleTap, AudioStreamInfo, DEFAULT_VOLUME_STEP, EqualizerConfig,
-    EqualizerPreset, EqualizerProcessor, FlacDecoder, LocalFileSource, OutputBackend,
-    OutputDeviceInfo, OutputMode, PlaybackState, ReplayGainConfig, ReplayGainResult,
-    SeekCapabilities, SourceDescriptor, TrackQueue, ValidatedAudioFile, VolumeState,
-    compute_replay_gain, prevent_clipping,
+    AudioError, AudioFormat, AudioOutput, AudioSampleTap, AudioStreamInfo, DEFAULT_VOLUME_STEP,
+    EqualizerConfig, EqualizerPreset, EqualizerProcessor, FlacDecoder, HttpClientConfig,
+    HttpStreamSource, LocalFileSource, OutputBackend, OutputDeviceInfo, OutputMode, PlaybackState,
+    ReplayGainConfig, ReplayGainResult, SeekCapabilities, SourceDescriptor, TrackQueue,
+    ValidatedAudioFile, VolumeState, compute_replay_gain, prevent_clipping,
 };
 
 /// Maximum number of decoded PCM packet buffers kept in flight.
@@ -1454,7 +1454,6 @@ impl PlaybackController {
         Ok(())
     }
 
-    #[cfg(test)]
     fn begin_loading(&self) -> Result<(), AudioError> {
         self.begin_loading_with_queue(TrackQueue::new(Vec::new()))
     }
@@ -1831,6 +1830,105 @@ pub fn play_local_flac_with_controller(
     play_local_playlist_with_controller(&[path.as_ref()], controller, shutdown, on_event)
 }
 
+/// Streams and plays a remote HTTP/HTTPS FLAC audio source through the default audio device.
+///
+/// Starts decoding and playback progressively as soon as the FLAC container header and
+/// initial audio frames arrive, without waiting for the complete file to download.
+pub fn play_http_flac(
+    url: &str,
+    shutdown: Arc<AtomicBool>,
+    on_event: impl FnMut(PlaybackEvent),
+) -> Result<PlaybackSummary, AudioError> {
+    play_http_flac_with_controller(
+        url,
+        HttpClientConfig::default(),
+        PlaybackController::new(),
+        shutdown,
+        on_event,
+    )
+}
+
+/// Streams and plays a remote HTTP/HTTPS FLAC audio source using a caller-supplied
+/// [`PlaybackController`] and [`HttpClientConfig`].
+pub fn play_http_flac_with_controller(
+    url: &str,
+    config: HttpClientConfig,
+    controller: PlaybackController,
+    shutdown: Arc<AtomicBool>,
+    mut on_event: impl FnMut(PlaybackEvent),
+) -> Result<PlaybackSummary, AudioError> {
+    controller.begin_loading()?;
+    on_event(PlaybackEvent::StateChanged(PlaybackState::Loading));
+
+    if should_stop_now(&controller, &shutdown) {
+        return Ok(
+            match stop_before_worker(
+                &controller,
+                None,
+                AudioStreamInfo::uninitialized(),
+                OutputDeviceInfo::uninitialized(),
+                &mut on_event,
+            ) {
+                TrackWaitOutcome::Ended(summary) | TrackWaitOutcome::Stopped(summary) => summary,
+                TrackWaitOutcome::SwitchTrack => unreachable!(),
+            },
+        );
+    }
+
+    let http_source = match HttpStreamSource::open_with_config(url, config) {
+        Ok(src) => src,
+        Err(err) => return Err(fail_and_emit(&controller, err, &mut on_event)),
+    };
+
+    if should_stop_now(&controller, &shutdown) {
+        return Ok(
+            match stop_before_worker(
+                &controller,
+                None,
+                AudioStreamInfo::uninitialized(),
+                OutputDeviceInfo::uninitialized(),
+                &mut on_event,
+            ) {
+                TrackWaitOutcome::Ended(summary) | TrackWaitOutcome::Stopped(summary) => summary,
+                TrackWaitOutcome::SwitchTrack => unreachable!(),
+            },
+        );
+    }
+
+    let (decoder, metadata, source_desc) = match http_source.into_decoder_and_metadata() {
+        Ok(parts) => parts,
+        Err(err) => return Err(fail_and_emit(&controller, err, &mut on_event)),
+    };
+
+    let stream_info = decoder.stream_info().clone();
+    let validated = ValidatedAudioFile {
+        path: PathBuf::from(&source_desc.id),
+        format: AudioFormat::Flac,
+        size_bytes: source_desc.content_length().unwrap_or(0),
+    };
+
+    let mut shared_output = None;
+    match play_decoded_track(
+        validated,
+        source_desc,
+        decoder,
+        stream_info,
+        metadata,
+        &controller,
+        &shutdown,
+        &mut shared_output,
+        &mut on_event,
+    )? {
+        TrackWaitOutcome::Ended(summary) | TrackWaitOutcome::Stopped(summary) => Ok(summary),
+        TrackWaitOutcome::SwitchTrack => Ok(PlaybackSummary {
+            final_state: PlaybackState::Stopped,
+            elapsed: controller.position(),
+            stream: AudioStreamInfo::uninitialized(),
+            output: OutputDeviceInfo::uninitialized(),
+        }),
+    }
+}
+
 /// Plays a sequence of local FLAC files using the default system audio device.
 ///
 /// Advances sequentially through the playlist, tracks playback history, and stops
@@ -1981,6 +2079,31 @@ fn play_single_queue_track(
         (validated, source_desc, decoder, stream_info, metadata)
     };
 
+    play_decoded_track(
+        validated,
+        source_desc,
+        decoder,
+        stream_info,
+        metadata,
+        controller,
+        shutdown,
+        shared_output,
+        on_event,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn play_decoded_track(
+    validated: ValidatedAudioFile,
+    source_desc: SourceDescriptor,
+    decoder: FlacDecoder,
+    stream_info: AudioStreamInfo,
+    metadata: crate::metadata::TrackMetadata,
+    controller: &PlaybackController,
+    shutdown: &AtomicBool,
+    shared_output: &mut Option<AudioOutput>,
+    on_event: &mut impl FnMut(PlaybackEvent),
+) -> Result<TrackWaitOutcome, AudioError> {
     if should_stop_now(controller, shutdown) {
         drop(decoder);
         return Ok(stop_before_worker(

@@ -16,7 +16,10 @@ use symphonia::core::io::MediaSource;
 
 use super::AudioError;
 use super::buffer::{BufferStatus, BufferedStreamSource, StreamBufferConfig};
-use super::source::{AudioSource, SourceCapabilities, SourceKind, SourceLifecycleState};
+use super::decoder::FlacDecoder;
+use super::source::{
+    AudioSource, SourceCapabilities, SourceDescriptor, SourceKind, SourceLifecycleState,
+};
 
 /// Default TCP/TLS connection establishment timeout (`10 seconds`).
 pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -44,12 +47,18 @@ pub struct HttpClientConfig {
 
 impl Default for HttpClientConfig {
     fn default() -> Self {
+        // Use a compact 8 KiB prebuffer for HTTP streams so progressive FLAC decoding
+        // begins as soon as the container header and initial audio frames arrive.
+        let buffer_config = StreamBufferConfig {
+            prebuffer_bytes: 8 * 1024,
+            ..Default::default()
+        };
         Self {
             connect_timeout: DEFAULT_HTTP_CONNECT_TIMEOUT,
             request_timeout: None,
             user_agent: DEFAULT_HTTP_USER_AGENT.to_string(),
             max_redirects: DEFAULT_HTTP_MAX_REDIRECTS,
-            buffer_config: StreamBufferConfig::default(),
+            buffer_config,
         }
     }
 }
@@ -359,6 +368,37 @@ impl HttpStreamSource {
     /// Returns `true` if the server advertised `Accept-Ranges: bytes`.
     pub fn accepts_byte_ranges(&self) -> bool {
         self.metadata.accept_ranges
+    }
+
+    /// Connects this HTTP stream to [`FlacDecoder`] for progressive decoding and
+    /// extracts merged stream/HTTP metadata without waiting for full download.
+    pub fn into_decoder_and_metadata(
+        self,
+    ) -> Result<
+        (
+            FlacDecoder,
+            crate::metadata::TrackMetadata,
+            SourceDescriptor,
+        ),
+        AudioError,
+    > {
+        let descriptor = self.descriptor();
+        let icy_name = self.metadata.icy_name.clone();
+        let decoder = FlacDecoder::from_audio_source(Box::new(self))?;
+
+        let availability = decoder.metadata_availability();
+        if !availability.has_stream_properties {
+            return Err(AudioError::DecodeError(
+                "remote FLAC stream is missing required audio stream properties".to_string(),
+            ));
+        }
+
+        let mut metadata = decoder.metadata().clone();
+        if metadata.title.is_none() {
+            metadata.title = icy_name;
+        }
+
+        Ok((decoder, metadata, descriptor))
     }
 }
 
