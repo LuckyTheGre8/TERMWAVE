@@ -37,8 +37,9 @@ pub use equalizer::{
     EqualizerProcessor, MAX_EQ_GAIN_DB, MIN_EQ_GAIN_DB, validate_band_gain_db,
 };
 pub use http::{
-    DEFAULT_HTTP_CONNECT_TIMEOUT, DEFAULT_HTTP_MAX_REDIRECTS, DEFAULT_HTTP_USER_AGENT,
-    HttpClientConfig, HttpStreamMetadata, HttpStreamSource, RangeSupport, validate_http_url,
+    DEFAULT_HTTP_CONNECT_TIMEOUT, DEFAULT_HTTP_MAX_REDIRECTS, DEFAULT_HTTP_MAX_RETRIES,
+    DEFAULT_HTTP_READ_TIMEOUT, DEFAULT_HTTP_USER_AGENT, HttpClientConfig, HttpStreamMetadata,
+    HttpStreamSource, RangeSupport, RecoveryPolicy, RecoverySnapshot, validate_http_url,
 };
 pub use output::{
     AudioDeviceDescriptor, AudioOutput, OutputBackend, OutputCapabilities, OutputDeviceInfo,

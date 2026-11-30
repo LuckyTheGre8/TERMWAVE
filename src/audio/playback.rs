@@ -19,8 +19,8 @@ use super::{
     AudioError, AudioFormat, AudioOutput, AudioSampleTap, AudioStreamInfo, DEFAULT_VOLUME_STEP,
     EqualizerConfig, EqualizerPreset, EqualizerProcessor, FlacDecoder, HttpClientConfig,
     HttpStreamSource, LocalFileSource, OutputBackend, OutputDeviceInfo, OutputMode, PlaybackState,
-    ReplayGainConfig, ReplayGainResult, SeekCapabilities, SourceDescriptor, TrackQueue,
-    ValidatedAudioFile, VolumeState, compute_replay_gain, prevent_clipping,
+    ReplayGainConfig, ReplayGainResult, SeekCapabilities, SourceDescriptor, StreamBufferConsumer,
+    TrackQueue, ValidatedAudioFile, VolumeState, compute_replay_gain, prevent_clipping,
 };
 
 /// Maximum number of decoded PCM packet buffers kept in flight.
@@ -409,7 +409,10 @@ impl fmt::Debug for ControllerInner {
 
 impl ControllerInner {
     fn apply_pause(&mut self) -> Result<(), AudioError> {
-        if self.state != PlaybackState::Playing {
+        if !matches!(
+            self.state,
+            PlaybackState::Playing | PlaybackState::Buffering
+        ) {
             return Err(AudioError::InvalidState(format!(
                 "cannot pause playback while in state {}",
                 self.state
@@ -422,6 +425,37 @@ impl ControllerInner {
         let _ = self.pause_active_timer();
         self.pending_events.push_back(PlaybackState::Paused);
         Ok(())
+    }
+
+    fn enter_buffering(&mut self) -> Result<bool, AudioError> {
+        if !matches!(
+            self.state,
+            PlaybackState::Playing | PlaybackState::Loading | PlaybackState::Seeking
+        ) {
+            return Ok(false);
+        }
+        if self.state == PlaybackState::Playing {
+            if let Some(player) = &self.player {
+                player.pause();
+            }
+            let _ = self.pause_active_timer();
+        }
+        self.state.transition_to(PlaybackState::Buffering)?;
+        self.pending_events.push_back(PlaybackState::Buffering);
+        Ok(true)
+    }
+
+    fn exit_buffering(&mut self) -> Result<bool, AudioError> {
+        if self.state != PlaybackState::Buffering {
+            return Ok(false);
+        }
+        self.state.transition_to(PlaybackState::Playing)?;
+        if let Some(player) = &self.player {
+            player.play();
+        }
+        self.active_since = Some(Instant::now());
+        self.pending_events.push_back(PlaybackState::Playing);
+        Ok(true)
     }
 
     fn apply_resume(&mut self) -> Result<(), AudioError> {
@@ -844,6 +878,33 @@ impl PlaybackController {
     /// Returns `true` if playback is currently [`PlaybackState::Paused`].
     pub fn is_paused(&self) -> bool {
         self.state() == PlaybackState::Paused
+    }
+
+    /// Returns `true` if playback is currently [`PlaybackState::Buffering`].
+    pub fn is_buffering(&self) -> bool {
+        self.state() == PlaybackState::Buffering
+    }
+
+    /// Transitions active playback into [`PlaybackState::Buffering`] when upstream data stalls.
+    ///
+    /// Pauses output and freezes elapsed position tracking while waiting for network data.
+    pub fn enter_buffering(&self) -> Result<bool, AudioError> {
+        let mut inner = self.lock_inner();
+        let entered = inner.enter_buffering()?;
+        if entered {
+            self.commit_and_notify(inner);
+        }
+        Ok(entered)
+    }
+
+    /// Resumes [`PlaybackState::Playing`] once stream buffering recovers.
+    pub fn exit_buffering(&self) -> Result<bool, AudioError> {
+        let mut inner = self.lock_inner();
+        let exited = inner.exit_buffering()?;
+        if exited {
+            self.commit_and_notify(inner);
+        }
+        Ok(exited)
     }
 
     /// Returns the current playback position within the active track.
@@ -1895,6 +1956,7 @@ pub fn play_http_flac_with_controller(
         );
     }
 
+    let buffer_consumer = http_source.buffer_consumer();
     let (decoder, metadata, source_desc) = match http_source.into_decoder_and_metadata() {
         Ok(parts) => parts,
         Err(err) => return Err(fail_and_emit(&controller, err, &mut on_event)),
@@ -1914,6 +1976,7 @@ pub fn play_http_flac_with_controller(
         decoder,
         stream_info,
         metadata,
+        Some(buffer_consumer),
         &controller,
         &shutdown,
         &mut shared_output,
@@ -2085,6 +2148,7 @@ fn play_single_queue_track(
         decoder,
         stream_info,
         metadata,
+        None,
         controller,
         shutdown,
         shared_output,
@@ -2099,6 +2163,7 @@ fn play_decoded_track(
     decoder: FlacDecoder,
     stream_info: AudioStreamInfo,
     metadata: crate::metadata::TrackMetadata,
+    buffer_consumer: Option<StreamBufferConsumer>,
     controller: &PlaybackController,
     shutdown: &AtomicBool,
     shared_output: &mut Option<AudioOutput>,
@@ -2342,6 +2407,7 @@ fn play_decoded_track(
         source_finished,
         seek_coordinator,
         shared_error,
+        buffer_consumer,
         on_event,
     )
 }
@@ -2472,6 +2538,7 @@ fn wait_for_playback(
     mut source_finished: Arc<AtomicBool>,
     mut seek_coordinator: Arc<SeekCoordinator>,
     shared_error: Arc<Mutex<Option<AudioError>>>,
+    buffer_consumer: Option<StreamBufferConsumer>,
     on_event: &mut impl FnMut(PlaybackEvent),
 ) -> Result<TrackWaitOutcome, AudioError> {
     let mut next_preloaded = false;
@@ -2488,6 +2555,14 @@ fn wait_for_playback(
                     &next.stop_decoder,
                     Some(&next.seek_coordinator),
                 );
+            }
+        }
+        if let Some(consumer) = &buffer_consumer {
+            let status = consumer.status();
+            if status.is_underrun && controller.state() == PlaybackState::Playing {
+                let _ = controller.enter_buffering();
+            } else if !status.is_underrun && controller.state() == PlaybackState::Buffering {
+                let _ = controller.exit_buffering();
             }
         }
         controller.drain_pending_events(on_event);
@@ -3955,5 +4030,33 @@ mod tests {
         assert!(!finished.load(Ordering::Acquire));
         assert_eq!(src.next(), None);
         assert!(finished.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn controller_manages_buffering_state_transitions_and_freezes_elapsed_time() {
+        let controller = PlaybackController::new();
+        controller.begin_loading().unwrap();
+        assert!(!controller.is_buffering());
+
+        // Loading -> Buffering
+        assert!(controller.enter_buffering().unwrap());
+        assert!(controller.is_buffering());
+        assert_eq!(controller.state(), PlaybackState::Buffering);
+
+        // Buffering -> Playing
+        assert!(controller.exit_buffering().unwrap());
+        assert!(!controller.is_buffering());
+        assert_eq!(controller.state(), PlaybackState::Playing);
+
+        thread::sleep(Duration::from_millis(20));
+        // Playing -> Buffering pauses elapsed progression
+        assert!(controller.enter_buffering().unwrap());
+        let frozen_pos = controller.position();
+        thread::sleep(Duration::from_millis(25));
+        assert_eq!(controller.position(), frozen_pos);
+
+        // Pausing from Buffering is allowed
+        controller.pause().unwrap();
+        assert_eq!(controller.state(), PlaybackState::Paused);
     }
 }

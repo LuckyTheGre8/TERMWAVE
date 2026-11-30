@@ -683,6 +683,11 @@ impl BufferedStreamSource {
     pub fn buffer_status(&self) -> BufferStatus {
         self.consumer.status()
     }
+
+    /// Returns a cloned consumer handle to observe buffer state from playback controllers.
+    pub fn buffer_consumer(&self) -> StreamBufferConsumer {
+        self.consumer.clone()
+    }
 }
 
 impl Read for BufferedStreamSource {

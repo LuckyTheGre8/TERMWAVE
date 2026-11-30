@@ -6,8 +6,10 @@
 
 use std::fmt;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::StatusCode;
 use reqwest::blocking::{Client, Response};
@@ -16,7 +18,7 @@ use reqwest::redirect::Policy;
 use symphonia::core::io::MediaSource;
 
 use super::AudioError;
-use super::buffer::{BufferStatus, BufferedStreamSource, StreamBufferConfig};
+use super::buffer::{BufferStatus, BufferedStreamSource, StreamBufferConfig, StreamBufferConsumer};
 use super::decoder::FlacDecoder;
 use super::source::{
     AudioSource, SourceCapabilities, SourceDescriptor, SourceKind, SourceLifecycleState,
@@ -25,17 +27,144 @@ use super::source::{
 /// Default TCP/TLS connection establishment timeout (`10 seconds`).
 pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default idle socket read timeout (`10 seconds`) to prevent indefinite blocking.
+pub const DEFAULT_HTTP_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Default maximum HTTP redirect hops followed when opening a stream.
 pub const DEFAULT_HTTP_MAX_REDIRECTS: usize = 10;
 
+/// Default maximum number of reconnect attempts after a transient disconnect.
+pub const DEFAULT_HTTP_MAX_RETRIES: usize = 3;
+
 /// Default HTTP `User-Agent` header sent by Termwave.
 pub const DEFAULT_HTTP_USER_AGENT: &str = concat!("termwave/", env!("CARGO_PKG_VERSION"));
+
+/// Bounded retry policy for transient HTTP/HTTPS connection and stream transfer interruptions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryPolicy {
+    /// Maximum number of reconnect attempts (`0` disables automatic retries).
+    pub max_retries: usize,
+    /// Initial delay before the first reconnect attempt.
+    pub initial_backoff: Duration,
+    /// Upper cap on exponential backoff delay between retries.
+    pub max_backoff: Duration,
+    /// Maximum total wall-clock budget allowed across recovery attempts before failing.
+    pub max_recovery_duration: Duration,
+}
+
+impl Default for RecoveryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: DEFAULT_HTTP_MAX_RETRIES,
+            initial_backoff: Duration::from_millis(200),
+            max_backoff: Duration::from_secs(3),
+            max_recovery_duration: Duration::from_secs(15),
+        }
+    }
+}
+
+impl RecoveryPolicy {
+    /// Creates a policy that disables automatic retries and fails immediately on disconnect.
+    pub fn disabled() -> Self {
+        Self {
+            max_retries: 0,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            max_recovery_duration: Duration::ZERO,
+        }
+    }
+
+    /// Computes exponential backoff duration for 0-based retry `attempt`, clamped by `max_backoff`.
+    pub fn backoff_for_attempt(&self, attempt: usize) -> Duration {
+        let shift = attempt.min(10) as u32;
+        let scaled = self
+            .initial_backoff
+            .saturating_mul(1_u32.checked_shl(shift).unwrap_or(u32::MAX));
+        scaled.min(self.max_backoff)
+    }
+}
+
+/// Snapshot of network recovery telemetry for an [`HttpStreamSource`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecoverySnapshot {
+    /// Total number of mid-stream or connection interruptions detected.
+    pub disconnect_count: u64,
+    /// Total number of reconnect attempts issued.
+    pub retry_attempts: u64,
+    /// Number of successful mid-stream resumes via HTTP `Range` or reconnect.
+    pub successful_resumes: u64,
+    /// Last recovery failure detail recorded, if any.
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct HttpRecoveryStats {
+    disconnect_count: AtomicU64,
+    retry_attempts: AtomicU64,
+    successful_resumes: AtomicU64,
+    last_error: Mutex<Option<String>>,
+}
+
+impl HttpRecoveryStats {
+    fn snapshot(&self) -> RecoverySnapshot {
+        RecoverySnapshot {
+            disconnect_count: self.disconnect_count.load(Ordering::Acquire),
+            retry_attempts: self.retry_attempts.load(Ordering::Acquire),
+            successful_resumes: self.successful_resumes.load(Ordering::Acquire),
+            last_error: self
+                .last_error
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
+        }
+    }
+
+    fn set_last_error(&self, msg: impl Into<String>) {
+        *self.last_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg.into());
+    }
+}
+
+#[derive(Debug, Default)]
+struct CancelSignal {
+    cancelled: AtomicBool,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+impl CancelSignal {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.cv.notify_all();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Sleeps up to `duration`, returning early (`false`) if cancelled.
+    fn wait_unless_cancelled(&self, duration: Duration) -> bool {
+        if self.is_cancelled() {
+            return false;
+        }
+        if duration.is_zero() {
+            return !self.is_cancelled();
+        }
+        let guard = self.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let (_guard, _) = self
+            .cv
+            .wait_timeout_while(guard, duration, |_| !self.is_cancelled())
+            .unwrap_or_else(|p| p.into_inner());
+        !self.is_cancelled()
+    }
+}
 
 /// Configuration options for opening an [`HttpStreamSource`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpClientConfig {
     /// Maximum duration allowed to establish the TCP/TLS connection.
     pub connect_timeout: Duration,
+    /// Optional idle socket read timeout to prevent indefinite blocking on stalled transfers.
+    pub read_timeout: Option<Duration>,
     /// Optional overall request/response timeout (typically `None` for long-running streams).
     pub request_timeout: Option<Duration>,
     /// `User-Agent` header value sent on HTTP/HTTPS requests.
@@ -44,6 +173,8 @@ pub struct HttpClientConfig {
     pub max_redirects: usize,
     /// Bounded streaming buffer configuration used to decouple network reads.
     pub buffer_config: StreamBufferConfig,
+    /// Bounded retry and resume policy for transient network failures.
+    pub recovery: RecoveryPolicy,
 }
 
 impl Default for HttpClientConfig {
@@ -56,10 +187,12 @@ impl Default for HttpClientConfig {
         };
         Self {
             connect_timeout: DEFAULT_HTTP_CONNECT_TIMEOUT,
+            read_timeout: Some(DEFAULT_HTTP_READ_TIMEOUT),
             request_timeout: None,
             user_agent: DEFAULT_HTTP_USER_AGENT.to_string(),
             max_redirects: DEFAULT_HTTP_MAX_REDIRECTS,
             buffer_config,
+            recovery: RecoveryPolicy::default(),
         }
     }
 }
@@ -68,6 +201,12 @@ impl HttpClientConfig {
     /// Sets the connection timeout.
     pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
         self.connect_timeout = timeout;
+        self
+    }
+
+    /// Sets the idle socket read timeout.
+    pub fn with_read_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.read_timeout = timeout;
         self
     }
 
@@ -86,6 +225,12 @@ impl HttpClientConfig {
     /// Sets the streaming ring buffer configuration.
     pub fn with_buffer_config(mut self, buffer_config: StreamBufferConfig) -> Self {
         self.buffer_config = buffer_config;
+        self
+    }
+
+    /// Sets the bounded network recovery policy.
+    pub fn with_recovery_policy(mut self, recovery: RecoveryPolicy) -> Self {
+        self.recovery = recovery;
         self
     }
 }
@@ -271,30 +416,189 @@ impl HttpStreamMetadata {
     }
 }
 
-/// Reader wrapper around [`reqwest::blocking::Response`] that detects interrupted or truncated transfers.
+/// Reader wrapper around [`reqwest::blocking::Response`] that detects disconnects and
+/// performs bounded HTTP `Range` resume when supported by the upstream server.
 struct HttpTransferReader {
+    client: Client,
+    parsed_url: reqwest::Url,
     response: Response,
     url: String,
+    base_offset: u64,
     expected_content_length: Option<u64>,
     bytes_read: u64,
+    range_support: RangeSupport,
+    recovery: RecoveryPolicy,
+    stats: Arc<HttpRecoveryStats>,
+    cancel: Arc<CancelSignal>,
 }
 
 impl HttpTransferReader {
-    fn new(response: Response, metadata: &HttpStreamMetadata) -> Self {
-        Self::with_expected_length(response, &metadata.url, metadata.content_length)
-    }
-
-    fn with_expected_length(
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        client: Client,
+        parsed_url: reqwest::Url,
         response: Response,
         url: &str,
+        base_offset: u64,
         expected_content_length: Option<u64>,
+        range_support: RangeSupport,
+        recovery: RecoveryPolicy,
+        stats: Arc<HttpRecoveryStats>,
+        cancel: Arc<CancelSignal>,
     ) -> Self {
         Self {
+            client,
+            parsed_url,
             response,
             url: url.to_string(),
+            base_offset,
             expected_content_length,
             bytes_read: 0,
+            range_support,
+            recovery,
+            stats,
+            cancel,
         }
+    }
+
+    /// Attempts bounded reconnection after a mid-stream network disconnect.
+    ///
+    /// Resumes from exact byte offset via `Range: bytes=<offset>-` when supported,
+    /// or reconnects from the start for unbounded live streams. Never blocks
+    /// indefinitely: enforces `max_retries`, `max_recovery_duration`, and `cancel`.
+    fn try_recover(&mut self, cause: &str, cause_kind: ErrorKind) -> std::io::Result<()> {
+        self.stats.disconnect_count.fetch_add(1, Ordering::AcqRel);
+        let resume_offset = self.base_offset.saturating_add(self.bytes_read);
+
+        if resume_offset > 0
+            && self.expected_content_length.is_some()
+            && !self.range_support.is_supported()
+        {
+            let msg = format!(
+                "network disconnect for '{}' after {} bytes ({cause}); server does not support HTTP Range resume",
+                self.url, resume_offset
+            );
+            self.stats.set_last_error(&msg);
+            return Err(std::io::Error::new(cause_kind, msg));
+        }
+
+        if self.recovery.max_retries == 0 {
+            let msg = format!(
+                "network disconnect for '{}' at byte {resume_offset} ({cause}); automatic retries disabled",
+                self.url
+            );
+            self.stats.set_last_error(&msg);
+            return Err(std::io::Error::new(cause_kind, msg));
+        }
+
+        let deadline = Instant::now() + self.recovery.max_recovery_duration;
+        let mut last_err_msg = cause.to_string();
+
+        for attempt in 0..self.recovery.max_retries {
+            if self.cancel.is_cancelled() {
+                return Err(std::io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    format!("HTTP transfer recovery cancelled for '{}'", self.url),
+                ));
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+
+            let wait = self
+                .recovery
+                .backoff_for_attempt(attempt)
+                .min(deadline.saturating_duration_since(now));
+            if !self.cancel.wait_unless_cancelled(wait) {
+                return Err(std::io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    format!("HTTP transfer recovery cancelled for '{}'", self.url),
+                ));
+            }
+
+            self.stats.retry_attempts.fetch_add(1, Ordering::AcqRel);
+
+            let mut req = self.client.get(self.parsed_url.clone());
+            if resume_offset > 0 && self.range_support.is_supported() {
+                req = req.header(RANGE, format!("bytes={resume_offset}-"));
+            }
+
+            let resp = match req.send() {
+                Ok(r) => r,
+                Err(err) => {
+                    last_err_msg = err.to_string();
+                    self.stats.set_last_error(&last_err_msg);
+                    continue;
+                }
+            };
+
+            let status = resp.status();
+            if resume_offset > 0 && self.range_support.is_supported() {
+                if status == StatusCode::PARTIAL_CONTENT {
+                    if let Some(cr_header) = resp
+                        .headers()
+                        .get(CONTENT_RANGE)
+                        .and_then(|v| v.to_str().ok())
+                        && let Some(start) = parse_content_range_start(cr_header)
+                        && start != resume_offset
+                    {
+                        last_err_msg = format!(
+                            "HTTP Content-Range start {start} did not match resume offset {resume_offset}"
+                        );
+                        self.stats.set_last_error(&last_err_msg);
+                        return Err(std::io::Error::new(ErrorKind::InvalidData, last_err_msg));
+                    }
+                    self.response = resp;
+                    self.stats.successful_resumes.fetch_add(1, Ordering::AcqRel);
+                    return Ok(());
+                } else if status == StatusCode::OK {
+                    let msg = format!(
+                        "cannot resume HTTP transfer for '{}' at byte {resume_offset}: server ignored Range header and returned 200 OK",
+                        self.url
+                    );
+                    self.stats.set_last_error(&msg);
+                    return Err(std::io::Error::new(ErrorKind::Unsupported, msg));
+                } else if is_transient_http_status(status) {
+                    last_err_msg = format_http_status_error(status);
+                    self.stats.set_last_error(&last_err_msg);
+                    continue;
+                } else {
+                    let msg = format!(
+                        "HTTP resume failed for '{}' at byte {resume_offset}: {}",
+                        self.url,
+                        format_http_status_error(status)
+                    );
+                    self.stats.set_last_error(&msg);
+                    return Err(std::io::Error::other(msg));
+                }
+            } else if status.is_success() {
+                self.response = resp;
+                self.stats.successful_resumes.fetch_add(1, Ordering::AcqRel);
+                return Ok(());
+            } else if is_transient_http_status(status) {
+                last_err_msg = format_http_status_error(status);
+                self.stats.set_last_error(&last_err_msg);
+                continue;
+            } else {
+                let msg = format!(
+                    "HTTP reconnect failed for '{}': {}",
+                    self.url,
+                    format_http_status_error(status)
+                );
+                self.stats.set_last_error(&msg);
+                return Err(std::io::Error::other(msg));
+            }
+        }
+
+        let attempts = self.stats.retry_attempts.load(Ordering::Acquire);
+        let msg = format!(
+            "HTTP transfer recovery exhausted for '{}' at byte {resume_offset} after {attempts} attempt(s): {last_err_msg}",
+            self.url
+        );
+        self.stats.set_last_error(&msg);
+        Err(std::io::Error::new(cause_kind, msg))
     }
 }
 
@@ -306,13 +610,12 @@ impl Read for HttpTransferReader {
                     if let Some(expected) = self.expected_content_length
                         && self.bytes_read < expected
                     {
-                        return Err(std::io::Error::new(
-                            ErrorKind::UnexpectedEof,
-                            format!(
-                                "interrupted HTTP transfer for '{}': received {} of {} bytes",
-                                self.url, self.bytes_read, expected
-                            ),
-                        ));
+                        let cause = format!(
+                            "premature EOF after {} of {} bytes",
+                            self.bytes_read, expected
+                        );
+                        self.try_recover(&cause, ErrorKind::UnexpectedEof)?;
+                        continue;
                     }
                     return Ok(0);
                 }
@@ -322,13 +625,11 @@ impl Read for HttpTransferReader {
                 }
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(err) => {
-                    return Err(std::io::Error::new(
-                        err.kind(),
-                        format!(
-                            "HTTP stream transfer error for '{}' after {} bytes: {}",
-                            self.url, self.bytes_read, err
-                        ),
-                    ));
+                    let kind = err.kind();
+                    let cause =
+                        format!("stream read failed after {} bytes: {err}", self.bytes_read);
+                    self.try_recover(&cause, kind)?;
+                    continue;
                 }
             }
         }
@@ -349,6 +650,8 @@ pub struct HttpStreamSource {
     buffered: BufferedStreamSource,
     metadata: HttpStreamMetadata,
     producer_handle: Option<JoinHandle<()>>,
+    cancel_signal: Arc<CancelSignal>,
+    recovery_stats: Arc<HttpRecoveryStats>,
     byte_pos: u64,
     eof_after_seek: bool,
     range_seek_count: u64,
@@ -361,36 +664,60 @@ impl HttpStreamSource {
     }
 
     /// Opens an HTTP or HTTPS audio stream with explicit client and buffer configuration.
+    ///
+    /// Applies bounded retries with exponential backoff on transient initial connection
+    /// timeouts or `502`/`503`/`504`/`429` responses while failing fast on permanent client errors.
     pub fn open_with_config(url: &str, config: HttpClientConfig) -> Result<Self, AudioError> {
         let parsed_url = validate_http_url(url)?;
         config.buffer_config.validate()?;
 
         let client = build_http_client(&config, url)?;
-        let response = client
-            .get(parsed_url.clone())
-            .send()
-            .map_err(|err| map_reqwest_error(url, err))?;
+        let recovery_stats = Arc::new(HttpRecoveryStats::default());
+        let cancel_signal = Arc::new(CancelSignal::default());
 
-        let status = response.status();
-        if !status.is_success() {
-            return Err(AudioError::HttpError {
-                url: url.to_string(),
-                status: Some(status.as_u16()),
-                reason: format_http_status_error(status),
-            });
-        }
+        let response = send_with_bounded_retries(
+            &client,
+            &parsed_url,
+            url,
+            &config.recovery,
+            &recovery_stats,
+            &cancel_signal,
+        )?;
 
         let final_url = response.url().clone();
         let metadata = HttpStreamMetadata::from_response(&response);
         let capabilities = metadata.to_capabilities();
-        let transfer_reader = HttpTransferReader::new(response, &metadata);
+        let transfer_reader = HttpTransferReader::new(
+            client.clone(),
+            final_url.clone(),
+            response,
+            &metadata.url,
+            0,
+            metadata.content_length,
+            metadata.range_support(),
+            config.recovery,
+            Arc::clone(&recovery_stats),
+            Arc::clone(&cancel_signal),
+        );
+
+        let mut effective_buf_cfg = config.buffer_config;
+        if let Some(read_to) = config.read_timeout {
+            let ms = u64::try_from(read_to.as_millis())
+                .unwrap_or(u64::MAX)
+                .max(1);
+            if effective_buf_cfg.underrun_timeout_ms == 0
+                || ms < effective_buf_cfg.underrun_timeout_ms
+            {
+                effective_buf_cfg.underrun_timeout_ms = ms;
+            }
+        }
 
         let (buffered, producer_handle) = BufferedStreamSource::from_reader(
             metadata.url.clone(),
             SourceKind::HttpStream,
             transfer_reader,
             capabilities,
-            config.buffer_config,
+            effective_buf_cfg,
         )?;
 
         Ok(Self {
@@ -400,6 +727,8 @@ impl HttpStreamSource {
             buffered,
             metadata,
             producer_handle: Some(producer_handle),
+            cancel_signal,
+            recovery_stats,
             byte_pos: 0,
             eof_after_seek: false,
             range_seek_count: 0,
@@ -414,6 +743,16 @@ impl HttpStreamSource {
     /// Returns current streaming ring buffer health and underrun metrics.
     pub fn buffer_status(&self) -> BufferStatus {
         self.buffered.buffer_status()
+    }
+
+    /// Returns a cloned consumer handle for observing live buffering/underrun states.
+    pub fn buffer_consumer(&self) -> StreamBufferConsumer {
+        self.buffered.buffer_consumer()
+    }
+
+    /// Returns a snapshot of network disconnect, retry, and resume recovery telemetry.
+    pub fn recovery_snapshot(&self) -> RecoverySnapshot {
+        self.recovery_stats.snapshot()
     }
 
     /// Returns the resolved stream URL.
@@ -545,18 +884,27 @@ impl HttpStreamSource {
             ));
         }
 
-        // Cleanly stop previous background producer before installing the new ranged stream.
+        // Cleanly cancel any pending retry backoff and stop previous producer thread.
+        self.cancel_signal.cancel();
         let _ = self.buffered.close();
         if let Some(handle) = self.producer_handle.take() {
             let _ = handle.join();
         }
+        let next_cancel = Arc::new(CancelSignal::default());
 
         let expected_remaining = total_len.saturating_sub(target);
         let capabilities = self.metadata.to_capabilities();
-        let transfer_reader = HttpTransferReader::with_expected_length(
+        let transfer_reader = HttpTransferReader::new(
+            self.client.clone(),
+            self.parsed_url.clone(),
             response,
             &self.metadata.url,
+            target,
             Some(expected_remaining),
+            self.metadata.range_support(),
+            self.config.recovery,
+            Arc::clone(&self.recovery_stats),
+            Arc::clone(&next_cancel),
         );
 
         let (buffered, producer_handle) = BufferedStreamSource::from_reader(
@@ -568,6 +916,7 @@ impl HttpStreamSource {
         )
         .map_err(|err| std::io::Error::other(err.to_string()))?;
 
+        self.cancel_signal = next_cancel;
         self.buffered = buffered;
         self.producer_handle = Some(producer_handle);
         self.byte_pos = target;
@@ -703,15 +1052,22 @@ impl AudioSource for HttpStreamSource {
     }
 
     fn close(&mut self) -> Result<(), AudioError> {
+        self.cancel_signal.cancel();
         self.buffered.close()?;
-        if let Some(handle) = self.producer_handle.take() {
-            let _ = handle.join();
-        }
+        let _ = self.producer_handle.take();
         Ok(())
     }
 
     fn into_media_source(self: Box<Self>) -> Box<dyn MediaSource> {
         self
+    }
+}
+
+impl Drop for HttpStreamSource {
+    fn drop(&mut self) {
+        self.cancel_signal.cancel();
+        let _ = self.buffered.close();
+        let _ = self.producer_handle.take();
     }
 }
 
@@ -729,6 +1085,98 @@ fn build_http_client(config: &HttpClientConfig, url: &str) -> Result<Client, Aud
         url: url.to_string(),
         status: None,
         reason: format!("failed to initialize HTTP client: {err}"),
+    })
+}
+
+fn is_transient_http_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
+fn send_with_bounded_retries(
+    client: &Client,
+    parsed_url: &reqwest::Url,
+    raw_url: &str,
+    policy: &RecoveryPolicy,
+    stats: &HttpRecoveryStats,
+    cancel: &CancelSignal,
+) -> Result<Response, AudioError> {
+    let deadline = Instant::now() + policy.max_recovery_duration;
+    let total_attempts = policy.max_retries.saturating_add(1);
+
+    for attempt in 0..total_attempts {
+        if cancel.is_cancelled() {
+            return Err(AudioError::TransferInterrupted {
+                url: raw_url.to_string(),
+                reason: "HTTP stream open cancelled".to_string(),
+            });
+        }
+
+        match client.get(parsed_url.clone()).send() {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    if attempt > 0 {
+                        stats.successful_resumes.fetch_add(1, Ordering::AcqRel);
+                    }
+                    return Ok(resp);
+                }
+                if !is_transient_http_status(status) || attempt + 1 >= total_attempts {
+                    return Err(AudioError::HttpError {
+                        url: raw_url.to_string(),
+                        status: Some(status.as_u16()),
+                        reason: if attempt > 0 {
+                            format!(
+                                "{} (after {} attempt(s))",
+                                format_http_status_error(status),
+                                attempt + 1
+                            )
+                        } else {
+                            format_http_status_error(status)
+                        },
+                    });
+                }
+                stats.disconnect_count.fetch_add(1, Ordering::AcqRel);
+                stats.set_last_error(format_http_status_error(status));
+            }
+            Err(err) => {
+                let retryable = err.is_timeout() || err.is_connect();
+                if !retryable || attempt + 1 >= total_attempts {
+                    return Err(map_reqwest_error(raw_url, err));
+                }
+                stats.disconnect_count.fetch_add(1, Ordering::AcqRel);
+                stats.set_last_error(err.to_string());
+            }
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        stats.retry_attempts.fetch_add(1, Ordering::AcqRel);
+        let backoff = policy
+            .backoff_for_attempt(attempt)
+            .min(deadline.saturating_duration_since(now));
+        if !cancel.wait_unless_cancelled(backoff) {
+            return Err(AudioError::TransferInterrupted {
+                url: raw_url.to_string(),
+                reason: "HTTP stream retry cancelled".to_string(),
+            });
+        }
+    }
+
+    Err(AudioError::NetworkTimeout {
+        url: raw_url.to_string(),
+        reason: format!(
+            "exceeded network recovery budget ({:?}) opening stream",
+            policy.max_recovery_duration
+        ),
     })
 }
 
@@ -1143,7 +1591,9 @@ mod tests {
         });
 
         let url = format!("http://{addr}/stalled.flac");
-        let cfg = test_config().with_request_timeout(Some(Duration::from_millis(120)));
+        let cfg = test_config()
+            .with_recovery_policy(RecoveryPolicy::disabled())
+            .with_request_timeout(Some(Duration::from_millis(120)));
         let err = HttpStreamSource::open_with_config(&url, cfg).unwrap_err();
         assert!(
             matches!(err, AudioError::NetworkTimeout { .. }),
@@ -1174,6 +1624,268 @@ mod tests {
         assert_eq!(source.lifecycle_state(), SourceLifecycleState::Failed);
 
         source.close().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn recovers_from_mid_stream_disconnect_via_http_range_resume() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("sine_16bit_44100_stereo.flac");
+        let flac_bytes = std::fs::read(fixture).expect("read flac fixture");
+        let total = flac_bytes.len();
+        let cutoff = 2048.min(total / 2);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind recovery server");
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+
+        let server = thread::spawn(move || {
+            let mut req_count = 0_usize;
+            while !stop_flag.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut req_buf = [0_u8; 4096];
+                        let n = stream.read(&mut req_buf).unwrap_or(0);
+                        if n == 0 {
+                            continue;
+                        }
+                        req_count += 1;
+                        let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                        let range_start = req_str.lines().find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("range") {
+                                v.trim()
+                                    .strip_prefix("bytes=")?
+                                    .split_once('-')?
+                                    .0
+                                    .parse::<usize>()
+                                    .ok()
+                            } else {
+                                None
+                            }
+                        });
+
+                        if req_count == 1 && range_start.is_none() {
+                            // First request: advertise full length + Accept-Ranges, drop mid-stream.
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nContent-Type: audio/flac\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(&flac_bytes[..cutoff]);
+                            let _ = stream.flush();
+                        } else if let Some(start) = range_start {
+                            let slice = &flac_bytes[start..];
+                            let end = total.saturating_sub(1);
+                            let resp = format!(
+                                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nContent-Type: audio/flac\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(slice);
+                            let _ = stream.flush();
+                        }
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let cfg = test_config().with_recovery_policy(RecoveryPolicy {
+            max_retries: 3,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(40),
+            max_recovery_duration: Duration::from_secs(3),
+        });
+        let url = format!("http://{addr}/recover.flac");
+        let source = HttpStreamSource::open_with_config(&url, cfg).expect("open HTTP source");
+        let recovery_stats = Arc::clone(&source.recovery_stats);
+
+        let mut decoder = crate::audio::FlacDecoder::from_audio_source(Box::new(source))
+            .expect("decode recovered FLAC stream");
+        let mut total_samples = 0_usize;
+        while let Some(samples) = decoder.decode_next().expect("decode recovered frame") {
+            total_samples += samples.len();
+        }
+        assert_eq!(total_samples, 4_410 * 2);
+
+        let stats = recovery_stats.snapshot();
+        assert!(stats.disconnect_count >= 1);
+        assert!(stats.retry_attempts >= 1);
+        assert!(stats.successful_resumes >= 1);
+
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn retries_transient_503_errors_with_bounded_recovery_and_recovers() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("sine_16bit_44100_stereo.flac");
+        let flac_bytes = std::fs::read(fixture).expect("read flac fixture");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind transient 503 port");
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+
+        let server = thread::spawn(move || {
+            let mut count = 0_usize;
+            while !stop_flag.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut req_buf = [0_u8; 1024];
+                        let _ = stream.read(&mut req_buf);
+                        count += 1;
+                        if count == 1 {
+                            let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nBusy";
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else {
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: audio/flac\r\nConnection: close\r\n\r\n",
+                                flac_bytes.len()
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(&flac_bytes);
+                        }
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let cfg = test_config().with_recovery_policy(RecoveryPolicy {
+            max_retries: 2,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(20),
+            max_recovery_duration: Duration::from_secs(2),
+        });
+        let url = format!("http://{addr}/flaky.flac");
+        let source = HttpStreamSource::open_with_config(&url, cfg)
+            .expect("open should succeed after retry on 503");
+        let stats = source.recovery_snapshot();
+        assert_eq!(stats.disconnect_count, 1);
+        assert_eq!(stats.retry_attempts, 1);
+        assert_eq!(stats.successful_resumes, 1);
+
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn exhausts_bounded_retries_without_indefinite_blocking_and_reports_useful_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind failing recovery port");
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+
+        let server = thread::spawn(move || {
+            let mut count = 0_usize;
+            while !stop_flag.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut req_buf = [0_u8; 1024];
+                        let _ = stream.read(&mut req_buf);
+                        count += 1;
+                        if count == 1 {
+                            let resp = "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n";
+                            let _ = stream.write_all(resp.as_bytes());
+                            let _ = stream.write_all(&[0x11_u8; 256]);
+                        } else {
+                            let resp = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nDown";
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let cfg = test_config().with_recovery_policy(RecoveryPolicy {
+            max_retries: 2,
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(20),
+            max_recovery_duration: Duration::from_secs(2),
+        });
+        let url = format!("http://{addr}/down.flac");
+        let mut source =
+            HttpStreamSource::open_with_config(&url, cfg).expect("open initial stream");
+
+        let mut out = Vec::new();
+        let err = source.read_to_end(&mut out).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("down.flac"), "missing URL in error: {msg}");
+        assert!(msg.contains("256"), "missing byte offset in error: {msg}");
+        assert!(
+            msg.contains("2 attempt"),
+            "missing retry count in error: {msg}"
+        );
+        assert_eq!(source.lifecycle_state(), SourceLifecycleState::Failed);
+
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn read_timeout_prevents_indefinite_blocking_on_stalled_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind body stall port");
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0_u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nContent-Type: audio/flac\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(&[0x22_u8; 16]);
+                let _ = stream.flush();
+                // Hold the body open with no further bytes until test completes.
+                let _ = done_rx.recv_timeout(Duration::from_secs(2));
+            }
+        });
+
+        let cfg = test_config()
+            .with_read_timeout(Some(Duration::from_millis(80)))
+            .with_recovery_policy(RecoveryPolicy::disabled())
+            .with_buffer_config(StreamBufferConfig {
+                capacity_bytes: MIN_STREAM_BUFFER_BYTES,
+                prebuffer_bytes: 0,
+                read_chunk_size: 1024,
+                underrun_timeout_ms: 500,
+            });
+        let url = format!("http://{addr}/stalled-body.flac");
+        let mut source = HttpStreamSource::open_with_config(&url, cfg).expect("open HTTP headers");
+
+        let mut out = Vec::new();
+        let start = Instant::now();
+        let err = source.read_to_end(&mut out).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(err.kind() == ErrorKind::BrokenPipe || err.kind() == ErrorKind::TimedOut);
+        assert_eq!(source.lifecycle_state(), SourceLifecycleState::Failed);
+
+        let _ = done_tx.send(());
         server.join().unwrap();
     }
 }

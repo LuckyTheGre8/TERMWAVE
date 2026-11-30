@@ -1,8 +1,8 @@
 # Termwave Development Log & Feature Inventory
 
 **Last Updated:** 2026-12-01  
-**Current Roadmap Position:** Phase 46 / 57 (Stage 6: Streaming Infrastructure In Progress)  
-**Latest Commit:** Phase 46 (`feat: support remote audio seeking`)
+**Current Roadmap Position:** Phase 47 / 57 (Stage 6: Streaming Infrastructure In Progress)  
+**Latest Commit:** Phase 47 (`feat: add streaming recovery`)
 
 ---
 
@@ -20,7 +20,7 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 ### Verification Baseline
 - `cargo fmt --check`: Passing
 - `cargo clippy --all-targets -- -D warnings`: 0 warnings
-- `cargo test`: **217 tests passing** (173 unit tests, 16 `flac_decoding` integration tests, 28 `playback_pipeline` integration tests)
+- `cargo test`: **222 tests passing** (178 unit tests, 16 `flac_decoding` integration tests, 28 `playback_pipeline` integration tests)
 - `cargo doc --no-deps`: Clean
 - `cargo build` & `cargo build --release`: Clean
 
@@ -97,7 +97,8 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 | **43** | Streaming buffer architecture | `e422e08` `feat: add streaming buffer architecture` | Added `src/audio/buffer.rs` (`StreamBuffer`, `StreamBufferProducer`, `StreamBufferConsumer`, `StreamBufferConfig`, `BufferStatus`, `BufferedStreamSource`), bounded ring buffering with backpressure, partial-read & `Interrupted` handling, prebuffer thresholds, underrun tracking/timeouts, background producer thread isolation, and `PlaybackConfig::stream_buffer` TOML persistence. |
 | **44** | HTTP source | `938cfbf` `feat: add HTTP audio sources` | Integrated `reqwest` (`blocking` + `rustls` TLS) and added `src/audio/http.rs` (`HttpStreamSource`, `HttpClientConfig`, `HttpStreamMetadata`, `validate_http_url`) supporting HTTP/HTTPS streams, response status & timeout error mapping (`AudioError::InvalidUrl`/`HttpError`/`NetworkTimeout`/`TransferInterrupted`), interrupted transfer detection, and local mock HTTP server tests. |
 | **45** | Remote FLAC decoding | `78ecfdf` `feat: support remote FLAC playback` | Connected `HttpStreamSource` to `FlacDecoder` & `PlaybackController` (`play_http_flac`, `play_http_flac_with_controller`, `HttpStreamSource::into_decoder_and_metadata`), added Symphonia stream-header `TrackMetadata` extraction & `MetadataAvailability` validation, enabled progressive decoding before complete download, routed HTTP/HTTPS URLs in `termwave play`, and tested with >1 MiB remote FLAC streams. |
-| **46** | HTTP seeking | `feat: support remote audio seeking` | Implemented HTTP `Range` support detection (`RangeSupport`, `Accept-Ranges: bytes`, `probe_range_support`), `206 Partial Content` range-based `Seek` on `HttpStreamSource` (including `Content-Range` verification & ignored-`Range` `200 OK` rejection), non-range stream fallback, and explicit seeking capability indicators (`SourceCapabilities::seek_indicator`, `NowPlayingInfo::seek_status_label`, CLI & TUI footer). |
+| **46** | HTTP seeking | `1d87b70` `feat: support remote audio seeking` | Implemented HTTP `Range` support detection (`RangeSupport`, `Accept-Ranges: bytes`, `probe_range_support`), `206 Partial Content` range-based `Seek` on `HttpStreamSource` (including `Content-Range` verification & ignored-`Range` `200 OK` rejection), non-range stream fallback, and explicit seeking capability indicators (`SourceCapabilities::seek_indicator`, `NowPlayingInfo::seek_status_label`, CLI & TUI footer). |
+| **47** | Network recovery | `feat: add streaming recovery` | Added `RecoveryPolicy` & `RecoverySnapshot` (`src/audio/http.rs`), mid-stream disconnect detection (`HttpTransferReader`) with bounded exponential backoff & HTTP `Range` resume, transient `429`/`5xx`/timeout connection retries, idle `read_timeout` & cancellable backoff preventing indefinite blocking, `PlaybackController::enter_buffering`/`exit_buffering` wiring to live ring-buffer underruns, and recovery tests. |
 
 ---
 
