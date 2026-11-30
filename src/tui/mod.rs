@@ -24,7 +24,10 @@ use ratatui::Frame;
 use ratatui::backend::Backend;
 use thiserror::Error;
 
-use crate::audio::{AudioError, PlaybackController, PlaybackSnapshot, QueueSnapshot};
+use crate::audio::{
+    AudioError, AudioSampleTap, PlaybackController, PlaybackSnapshot, PlaybackState, QueueSnapshot,
+    SpectrumAnalyzer,
+};
 use crate::config::{AppConfig, ThemeConfig};
 use crate::library::{LibraryDatabase, LibraryError};
 
@@ -139,6 +142,10 @@ pub struct TuiState {
     pub theme: TuiTheme,
     /// Cached terminal album artwork state and protocol cleanup tracking.
     pub artwork: TerminalArtworkState,
+    /// Off-callback FFT spectrum analyzer for real-time visualization.
+    pub visualizer: SpectrumAnalyzer,
+    /// Latest normalized frequency band magnitudes (`0.0..=1.0`).
+    pub visualizer_bands: Vec<f32>,
     /// Selection cursor for the Queue section.
     queue_cursor: ListCursor,
 }
@@ -154,6 +161,7 @@ impl TuiState {
     pub fn new() -> Self {
         let config = AppConfig::default();
         let theme = TuiTheme::from_config(&config.theme);
+        let vis_cfg = config.playback.visualizer;
         Self {
             should_quit: false,
             needs_redraw: true,
@@ -172,6 +180,8 @@ impl TuiState {
             config,
             theme,
             artwork: TerminalArtworkState::default(),
+            visualizer: SpectrumAnalyzer::new(vis_cfg.fft_size, vis_cfg.band_count),
+            visualizer_bands: vec![0.0; vis_cfg.band_count],
             queue_cursor: ListCursor::default(),
         }
     }
@@ -186,7 +196,35 @@ impl TuiState {
     /// Applies a new [`AppConfig`] and updates the resolved [`TuiTheme`].
     pub fn apply_config(&mut self, config: AppConfig) {
         self.theme = TuiTheme::from_config(&config.theme);
+        self.visualizer = SpectrumAnalyzer::new(
+            config.playback.visualizer.fft_size,
+            config.playback.visualizer.band_count,
+        );
+        self.visualizer_bands = vec![0.0; config.playback.visualizer.band_count];
         self.config = config;
+        self.needs_redraw = true;
+    }
+
+    /// Updates FFT spectrum bands from the lock-free audio tap when active and visible.
+    ///
+    /// Skips FFT computation when visualization is disabled, playback is not active,
+    /// or the user is viewing a section without a visualizer to minimize CPU usage.
+    pub fn update_visualizer(&mut self, tap: &AudioSampleTap) {
+        let cfg = &self.config.playback.visualizer;
+        if !cfg.enabled
+            || self.playback.state != PlaybackState::Playing
+            || self.active_section != NavSection::Home
+        {
+            if self.visualizer_bands.iter().any(|&v| v > 0.0) {
+                self.visualizer.clear();
+                self.visualizer_bands.fill(0.0);
+                self.needs_redraw = true;
+            }
+            return;
+        }
+        let bands = self.visualizer.analyze_from_tap(tap, cfg);
+        self.visualizer_bands.clear();
+        self.visualizer_bands.extend_from_slice(bands);
         self.needs_redraw = true;
     }
 
@@ -590,6 +628,8 @@ pub fn run_tui_loop_with_controller<B: Backend>(
     tick_rate: Duration,
 ) -> Result<TuiState, TuiError> {
     let mut state = TuiState::new();
+    let sample_tap = controller.sample_tap();
+    sample_tap.set_enabled(state.config.playback.visualizer.enabled);
     state.sync_playback(controller.snapshot());
     state.sync_queue(controller.queue_snapshot());
     if let Ok(area) = terminal.inner().size() {
@@ -627,6 +667,7 @@ pub fn run_tui_loop_with_controller<B: Backend>(
             state.handle_event(TuiInputEvent::Tick);
             state.sync_playback(controller.snapshot());
             state.sync_queue(controller.queue_snapshot());
+            state.update_visualizer(&sample_tap);
             last_tick = Instant::now();
         }
     }

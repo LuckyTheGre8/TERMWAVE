@@ -13,8 +13,10 @@ pub mod metadata;
 pub mod tui;
 
 pub use audio::{
-    EQ_BAND_COUNT, EQ_BAND_FREQUENCIES_HZ, EQ_BAND_LABELS, EqualizerConfig, EqualizerPreset,
-    EqualizerProcessor, ReplayGainConfig, ReplayGainMode, ReplayGainResult,
+    AudioSampleTap, DEFAULT_BAND_COUNT, DEFAULT_FFT_SIZE, DEFAULT_SMOOTHING, EQ_BAND_COUNT,
+    EQ_BAND_FREQUENCIES_HZ, EQ_BAND_LABELS, EqualizerConfig, EqualizerPreset, EqualizerProcessor,
+    MAX_BAND_COUNT, MAX_FFT_SIZE, MIN_BAND_COUNT, MIN_FFT_SIZE, ReplayGainConfig, ReplayGainMode,
+    ReplayGainResult, SpectrumAnalyzer, VisualizerConfig, VisualizerStyle, render_spectrum_string,
 };
 pub use config::{
     AppConfig, ColorSpec, ConfigError, KeybindingsConfig, PlaybackConfig, ThemeConfig, ThemePreset,

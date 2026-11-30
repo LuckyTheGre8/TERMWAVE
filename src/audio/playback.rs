@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use rodio::{ChannelCount, Player, SampleRate, Source};
 
 use super::{
-    AudioError, AudioOutput, AudioStreamInfo, DEFAULT_VOLUME_STEP, EqualizerConfig,
+    AudioError, AudioOutput, AudioSampleTap, AudioStreamInfo, DEFAULT_VOLUME_STEP, EqualizerConfig,
     EqualizerPreset, EqualizerProcessor, FlacDecoder, OutputDeviceInfo, PlaybackState,
     ReplayGainConfig, ReplayGainResult, SeekCapabilities, TrackQueue, ValidatedAudioFile,
     VolumeState, compute_replay_gain, prevent_clipping, validate_audio_file,
@@ -232,6 +232,7 @@ struct ControllerInner {
     replay_gain_bits: AtomicGain,
     equalizer: EqualizerConfig,
     shared_eq: Arc<SharedEqualizerState>,
+    sample_tap: Arc<AudioSampleTap>,
     seek_capabilities: SeekCapabilities,
     seek_coordinator: Option<Arc<SeekCoordinator>>,
     resume_after_seek: PlaybackState,
@@ -1234,6 +1235,16 @@ impl PlaybackController {
         Arc::clone(&self.lock_inner().shared_eq)
     }
 
+    /// Returns a handle to the lock-free [`AudioSampleTap`] for off-callback visualization.
+    pub fn sample_tap(&self) -> Arc<AudioSampleTap> {
+        Arc::clone(&self.lock_inner().sample_tap)
+    }
+
+    /// Enables or disables audio sample capture for visualization.
+    pub fn set_visualizer_enabled(&self, enabled: bool) {
+        self.lock_inner().sample_tap.set_enabled(enabled);
+    }
+
     /// Increases volume by the default 5% step, clamped safely at unity gain (`1.0`).
     pub fn increase_volume(&self) -> f32 {
         self.adjust_volume(DEFAULT_VOLUME_STEP)
@@ -1449,6 +1460,7 @@ impl PlaybackController {
                 Arc::clone(&ready.decoder_done),
                 Arc::clone(&inner.replay_gain_bits.0),
                 Arc::clone(&inner.shared_eq),
+                Arc::clone(&inner.sample_tap),
             );
             player.set_volume(effective_volume);
             player.append(source);
@@ -2005,6 +2017,7 @@ fn play_single_queue_track(
         Arc::clone(&decoder_done),
         controller.replay_gain_bits_handle(),
         controller.shared_eq_handle(),
+        controller.sample_tap(),
     );
 
     let player = Player::connect_new(output.mixer());
@@ -2428,6 +2441,7 @@ struct ChannelAudioSource {
     shared_eq: Arc<SharedEqualizerState>,
     eq_revision: u64,
     equalizer: EqualizerProcessor,
+    sample_tap: Arc<AudioSampleTap>,
 }
 
 impl ChannelAudioSource {
@@ -2441,10 +2455,12 @@ impl ChannelAudioSource {
         decoder_done: Arc<AtomicBool>,
         replay_gain_bits: Arc<AtomicU32>,
         shared_eq: Arc<SharedEqualizerState>,
+        sample_tap: Arc<AudioSampleTap>,
     ) -> Self {
         let (eq_revision, eq_config) = shared_eq.snapshot();
         let equalizer =
             EqualizerProcessor::new(sample_rate.get(), usize::from(channels.get()), eq_config);
+        sample_tap.set_sample_rate(sample_rate.get());
         Self {
             current_chunk: initial_chunk,
             offset: 0,
@@ -2459,6 +2475,7 @@ impl ChannelAudioSource {
             shared_eq,
             eq_revision,
             equalizer,
+            sample_tap,
         }
     }
 }
@@ -2495,6 +2512,9 @@ impl Iterator for ChannelAudioSource {
                     .equalizer
                     .process_sample(self.channel_cursor, rg_scaled);
                 let sample = prevent_clipping(eq_out);
+                if self.channel_cursor == 0 {
+                    self.sample_tap.push_sample(sample);
+                }
                 self.offset += 1;
                 self.channel_cursor = (self.channel_cursor + 1) % ch_count;
                 return Some(sample);
@@ -2564,6 +2584,7 @@ mod tests {
             done,
             Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             Arc::new(SharedEqualizerState::default()),
+            Arc::new(AudioSampleTap::new(false)),
         );
         assert_eq!(src.channels(), channels);
         assert_eq!(src.sample_rate(), rate);
@@ -2588,6 +2609,7 @@ mod tests {
             Arc::clone(&done),
             Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             Arc::new(SharedEqualizerState::default()),
+            Arc::new(AudioSampleTap::new(false)),
         );
 
         // Initial stereo frame
@@ -3099,6 +3121,7 @@ mod tests {
             done,
             Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             Arc::new(SharedEqualizerState::default()),
+            Arc::new(AudioSampleTap::new(false)),
         );
         let samples: Vec<f32> = src.collect();
         assert_eq!(samples, vec![1.0, -1.0, 0.5, 0.0]);
@@ -3121,6 +3144,7 @@ mod tests {
             done,
             Arc::clone(&gain_bits),
             Arc::new(SharedEqualizerState::default()),
+            Arc::new(AudioSampleTap::new(false)),
         );
         let samples: Vec<f32> = src.collect();
         assert_eq!(samples, vec![0.4, -0.3]);

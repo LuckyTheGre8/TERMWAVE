@@ -565,6 +565,16 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState) {
                     format!("Stats:   {}", np.stats_line),
                     Style::default().fg(Color::DarkGray),
                 )));
+                if state.config.playback.visualizer.enabled && !state.visualizer_bands.is_empty() {
+                    let bars = crate::audio::render_spectrum_string(
+                        &state.visualizer_bands,
+                        state.config.playback.visualizer.style,
+                    );
+                    lines.push(Line::from(Span::styled(
+                        format!("Spectrum: {bars}"),
+                        Style::default().fg(state.theme.accent),
+                    )));
+                }
             }
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(

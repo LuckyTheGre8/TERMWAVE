@@ -12,6 +12,7 @@ pub mod playback;
 pub mod queue;
 pub mod replay_gain;
 pub mod validation;
+pub mod visualizer;
 pub mod volume;
 
 use std::fmt;
@@ -38,6 +39,11 @@ pub use replay_gain::{
     compute_replay_gain, db_to_linear, linear_to_db, validate_preamp_db,
 };
 pub use validation::{AudioFormat, ValidatedAudioFile, validate_audio_file};
+pub use visualizer::{
+    AudioSampleTap, DEFAULT_BAND_COUNT, DEFAULT_FFT_SIZE, DEFAULT_SMOOTHING, MAX_BAND_COUNT,
+    MAX_FFT_SIZE, MIN_BAND_COUNT, MIN_FFT_SIZE, SpectrumAnalyzer, VisualizerConfig,
+    VisualizerStyle, render_spectrum_string,
+};
 pub use volume::{
     DEFAULT_VOLUME, DEFAULT_VOLUME_STEP, MAX_VOLUME, MIN_VOLUME, VolumeState, prevent_clipping,
     scale_sample_safely, validate_volume, volume_from_percent,
