@@ -18,9 +18,10 @@ use rodio::{ChannelCount, Player, SampleRate, Source};
 use super::{
     AudioError, AudioFormat, AudioOutput, AudioSampleTap, AudioStreamInfo, DEFAULT_VOLUME_STEP,
     EqualizerConfig, EqualizerPreset, EqualizerProcessor, FlacDecoder, HttpClientConfig,
-    HttpStreamSource, LocalFileSource, OutputBackend, OutputDeviceInfo, OutputMode, PlaybackState,
-    ReplayGainConfig, ReplayGainResult, SeekCapabilities, SourceDescriptor, StreamBufferConsumer,
-    TrackQueue, ValidatedAudioFile, VolumeState, compute_replay_gain, prevent_clipping,
+    HttpStreamSource, LocalFileSource, NetworkFileSource, OutputBackend, OutputDeviceInfo,
+    OutputMode, PlaybackState, ReplayGainConfig, ReplayGainResult, SeekCapabilities,
+    SourceDescriptor, StreamBufferConsumer, TrackQueue, ValidatedAudioFile, VolumeState,
+    compute_replay_gain, prevent_clipping,
 };
 
 /// Maximum number of decoded PCM packet buffers kept in flight.
@@ -1977,6 +1978,106 @@ pub fn play_http_flac_with_controller(
         stream_info,
         metadata,
         Some(buffer_consumer),
+        &controller,
+        &shutdown,
+        &mut shared_output,
+        &mut on_event,
+    )? {
+        TrackWaitOutcome::Ended(summary) | TrackWaitOutcome::Stopped(summary) => Ok(summary),
+        TrackWaitOutcome::SwitchTrack => Ok(PlaybackSummary {
+            final_state: PlaybackState::Stopped,
+            elapsed: controller.position(),
+            stream: AudioStreamInfo::uninitialized(),
+            output: OutputDeviceInfo::uninitialized(),
+        }),
+    }
+}
+
+/// Plays a network-hosted FLAC audio source (SMB/UNC mount or WebDAV URL) using
+/// default [`HttpClientConfig`].
+pub fn play_network_flac(
+    location: &str,
+    shutdown: Arc<AtomicBool>,
+    on_event: impl FnMut(PlaybackEvent),
+) -> Result<PlaybackSummary, AudioError> {
+    play_network_flac_with_controller(
+        location,
+        HttpClientConfig::default(),
+        PlaybackController::new(),
+        shutdown,
+        on_event,
+    )
+}
+
+/// Plays a network-hosted FLAC audio source (SMB/UNC mount or WebDAV URL) using
+/// a caller-supplied [`PlaybackController`] and [`HttpClientConfig`].
+pub fn play_network_flac_with_controller(
+    location: &str,
+    config: HttpClientConfig,
+    controller: PlaybackController,
+    shutdown: Arc<AtomicBool>,
+    mut on_event: impl FnMut(PlaybackEvent),
+) -> Result<PlaybackSummary, AudioError> {
+    controller.begin_loading()?;
+    on_event(PlaybackEvent::StateChanged(PlaybackState::Loading));
+
+    if should_stop_now(&controller, &shutdown) {
+        return Ok(
+            match stop_before_worker(
+                &controller,
+                None,
+                AudioStreamInfo::uninitialized(),
+                OutputDeviceInfo::uninitialized(),
+                &mut on_event,
+            ) {
+                TrackWaitOutcome::Ended(summary) | TrackWaitOutcome::Stopped(summary) => summary,
+                TrackWaitOutcome::SwitchTrack => unreachable!(),
+            },
+        );
+    }
+
+    let net_source = match NetworkFileSource::open_with_config(location, config) {
+        Ok(src) => src,
+        Err(err) => return Err(fail_and_emit(&controller, err, &mut on_event)),
+    };
+
+    if should_stop_now(&controller, &shutdown) {
+        return Ok(
+            match stop_before_worker(
+                &controller,
+                None,
+                AudioStreamInfo::uninitialized(),
+                OutputDeviceInfo::uninitialized(),
+                &mut on_event,
+            ) {
+                TrackWaitOutcome::Ended(summary) | TrackWaitOutcome::Stopped(summary) => summary,
+                TrackWaitOutcome::SwitchTrack => unreachable!(),
+            },
+        );
+    }
+
+    let buffer_consumer = net_source.buffer_consumer();
+    let (decoder, metadata, source_desc, validated_opt) =
+        match net_source.into_decoder_and_metadata() {
+            Ok(parts) => parts,
+            Err(err) => return Err(fail_and_emit(&controller, err, &mut on_event)),
+        };
+
+    let stream_info = decoder.stream_info().clone();
+    let validated = validated_opt.unwrap_or_else(|| ValidatedAudioFile {
+        path: PathBuf::from(&source_desc.id),
+        format: AudioFormat::Flac,
+        size_bytes: source_desc.content_length().unwrap_or(0),
+    });
+
+    let mut shared_output = None;
+    match play_decoded_track(
+        validated,
+        source_desc,
+        decoder,
+        stream_info,
+        metadata,
+        buffer_consumer,
         &controller,
         &shutdown,
         &mut shared_output,

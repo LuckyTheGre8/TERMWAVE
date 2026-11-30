@@ -9,6 +9,7 @@ pub mod buffer;
 pub mod decoder;
 pub mod equalizer;
 pub mod http;
+pub mod network;
 pub mod output;
 pub mod playback;
 pub mod queue;
@@ -41,6 +42,10 @@ pub use http::{
     DEFAULT_HTTP_READ_TIMEOUT, DEFAULT_HTTP_USER_AGENT, HttpClientConfig, HttpStreamMetadata,
     HttpStreamSource, RangeSupport, RecoveryPolicy, RecoverySnapshot, validate_http_url,
 };
+pub use network::{
+    NetworkFileSource, NetworkLocation, parse_network_location, resolve_smb_uri,
+    verify_nas_path_reachable,
+};
 pub use output::{
     AudioDeviceDescriptor, AudioOutput, OutputBackend, OutputCapabilities, OutputDeviceInfo,
     OutputMode, available_output_backends, detect_default_output_device, enumerate_output_devices,
@@ -50,6 +55,7 @@ pub use playback::{
     PlaybackController, PlaybackEvent, PlaybackSnapshot, PlaybackSummary, PlaybackTrackInfo,
     PreloadedTrack, QueueSnapshot, play_http_flac, play_http_flac_with_controller, play_local_flac,
     play_local_flac_with_controller, play_local_playlist, play_local_playlist_with_controller,
+    play_network_flac, play_network_flac_with_controller,
 };
 pub use queue::TrackQueue;
 pub use replay_gain::{
@@ -282,6 +288,15 @@ pub enum AudioError {
         /// Remote URL.
         url: String,
         /// Interruption details.
+        reason: String,
+    },
+
+    /// Network-hosted file, SMB share, or NAS location is unreachable or unavailable.
+    #[error("network location unavailable '{location}': {reason}")]
+    NetworkUnavailable {
+        /// Network path, UNC share, or URI.
+        location: String,
+        /// Explanation of why the resource could not be reached.
         reason: String,
     },
 

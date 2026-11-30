@@ -175,6 +175,8 @@ pub struct HttpClientConfig {
     pub buffer_config: StreamBufferConfig,
     /// Bounded retry and resume policy for transient network failures.
     pub recovery: RecoveryPolicy,
+    /// Optional HTTP Basic authentication credentials `(username, password)`.
+    pub basic_auth: Option<(String, Option<String>)>,
 }
 
 impl Default for HttpClientConfig {
@@ -193,6 +195,7 @@ impl Default for HttpClientConfig {
             max_redirects: DEFAULT_HTTP_MAX_REDIRECTS,
             buffer_config,
             recovery: RecoveryPolicy::default(),
+            basic_auth: None,
         }
     }
 }
@@ -231,6 +234,16 @@ impl HttpClientConfig {
     /// Sets the bounded network recovery policy.
     pub fn with_recovery_policy(mut self, recovery: RecoveryPolicy) -> Self {
         self.recovery = recovery;
+        self
+    }
+
+    /// Sets optional HTTP Basic authentication credentials `(username, password)`.
+    pub fn with_basic_auth(
+        mut self,
+        username: impl Into<String>,
+        password: Option<String>,
+    ) -> Self {
+        self.basic_auth = Some((username.into(), password));
         self
     }
 }
@@ -421,6 +434,7 @@ impl HttpStreamMetadata {
 struct HttpTransferReader {
     client: Client,
     parsed_url: reqwest::Url,
+    basic_auth: Option<(String, Option<String>)>,
     response: Response,
     url: String,
     base_offset: u64,
@@ -437,6 +451,7 @@ impl HttpTransferReader {
     fn new(
         client: Client,
         parsed_url: reqwest::Url,
+        basic_auth: Option<(String, Option<String>)>,
         response: Response,
         url: &str,
         base_offset: u64,
@@ -449,6 +464,7 @@ impl HttpTransferReader {
         Self {
             client,
             parsed_url,
+            basic_auth,
             response,
             url: url.to_string(),
             base_offset,
@@ -520,7 +536,11 @@ impl HttpTransferReader {
 
             self.stats.retry_attempts.fetch_add(1, Ordering::AcqRel);
 
-            let mut req = self.client.get(self.parsed_url.clone());
+            let mut req = build_get_request(
+                &self.client,
+                self.parsed_url.clone(),
+                self.basic_auth.as_ref(),
+            );
             if resume_offset > 0 && self.range_support.is_supported() {
                 req = req.header(RANGE, format!("bytes={resume_offset}-"));
             }
@@ -679,6 +699,7 @@ impl HttpStreamSource {
             &client,
             &parsed_url,
             url,
+            config.basic_auth.as_ref(),
             &config.recovery,
             &recovery_stats,
             &cancel_signal,
@@ -690,6 +711,7 @@ impl HttpStreamSource {
         let transfer_reader = HttpTransferReader::new(
             client.clone(),
             final_url.clone(),
+            config.basic_auth.clone(),
             response,
             &metadata.url,
             0,
@@ -797,12 +819,14 @@ impl HttpStreamSource {
 
     /// Actively probes whether the server honors `Range: bytes=0-0` requests.
     pub fn probe_range_support(&self) -> Result<RangeSupport, AudioError> {
-        let response = self
-            .client
-            .get(self.parsed_url.clone())
-            .header(RANGE, "bytes=0-0")
-            .send()
-            .map_err(|err| map_reqwest_error(&self.metadata.url, err))?;
+        let response = build_get_request(
+            &self.client,
+            self.parsed_url.clone(),
+            self.config.basic_auth.as_ref(),
+        )
+        .header(RANGE, "bytes=0-0")
+        .send()
+        .map_err(|err| map_reqwest_error(&self.metadata.url, err))?;
 
         let status = response.status();
         if status == StatusCode::PARTIAL_CONTENT {
@@ -831,25 +855,27 @@ impl HttpStreamSource {
 
     fn perform_range_seek(&mut self, target: u64, total_len: u64) -> std::io::Result<()> {
         let range_header = format!("bytes={target}-");
-        let response = self
-            .client
-            .get(self.parsed_url.clone())
-            .header(RANGE, range_header)
-            .send()
-            .map_err(|err| {
-                let kind = if err.is_timeout() {
-                    ErrorKind::TimedOut
-                } else {
-                    ErrorKind::Other
-                };
-                std::io::Error::new(
-                    kind,
-                    format!(
-                        "HTTP range seek request failed for '{}' at byte {target}: {err}",
-                        self.metadata.url
-                    ),
-                )
-            })?;
+        let response = build_get_request(
+            &self.client,
+            self.parsed_url.clone(),
+            self.config.basic_auth.as_ref(),
+        )
+        .header(RANGE, range_header)
+        .send()
+        .map_err(|err| {
+            let kind = if err.is_timeout() {
+                ErrorKind::TimedOut
+            } else {
+                ErrorKind::Other
+            };
+            std::io::Error::new(
+                kind,
+                format!(
+                    "HTTP range seek request failed for '{}' at byte {target}: {err}",
+                    self.metadata.url
+                ),
+            )
+        })?;
 
         let status = response.status();
         if status == StatusCode::RANGE_NOT_SATISFIABLE {
@@ -897,6 +923,7 @@ impl HttpStreamSource {
         let transfer_reader = HttpTransferReader::new(
             self.client.clone(),
             self.parsed_url.clone(),
+            self.config.basic_auth.clone(),
             response,
             &self.metadata.url,
             target,
@@ -1099,10 +1126,24 @@ fn is_transient_http_status(status: StatusCode) -> bool {
     )
 }
 
+fn build_get_request(
+    client: &Client,
+    url: reqwest::Url,
+    basic_auth: Option<&(String, Option<String>)>,
+) -> reqwest::blocking::RequestBuilder {
+    let req = client.get(url);
+    if let Some((user, pass)) = basic_auth {
+        req.basic_auth(user, pass.as_deref())
+    } else {
+        req
+    }
+}
+
 fn send_with_bounded_retries(
     client: &Client,
     parsed_url: &reqwest::Url,
     raw_url: &str,
+    basic_auth: Option<&(String, Option<String>)>,
     policy: &RecoveryPolicy,
     stats: &HttpRecoveryStats,
     cancel: &CancelSignal,
@@ -1118,7 +1159,7 @@ fn send_with_bounded_retries(
             });
         }
 
-        match client.get(parsed_url.clone()).send() {
+        match build_get_request(client, parsed_url.clone(), basic_auth).send() {
             Ok(resp) => {
                 let status = resp.status();
                 if status.is_success() {

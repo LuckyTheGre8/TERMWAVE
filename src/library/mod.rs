@@ -8,6 +8,7 @@ pub mod db;
 pub mod favorites;
 pub mod history;
 pub mod indexer;
+pub mod network;
 pub mod scanner;
 pub mod search;
 
@@ -23,6 +24,11 @@ pub use history::{
 };
 pub use indexer::{
     IndexOptions, IndexSummary, index_directory, index_scan_summary, rescan_library,
+};
+pub use network::{
+    NetworkIndexSummary, NetworkLibraryRoot, NetworkRootHealth, NetworkScanOptions,
+    NetworkScanSummary, RemoteTrackEntry, WebDavEntry, discover_network_library,
+    index_network_library, parse_webdav_propfind_response,
 };
 pub use scanner::{
     BackgroundScanHandle, ScanOptions, ScanProgress, ScanSummary, ScanWarning, ScannedAudioFormat,
@@ -57,6 +63,15 @@ pub enum LibraryError {
     /// Database migration failed.
     #[error("library migration failed at version {version}: {message}")]
     MigrationFailed { version: u32, message: String },
+
+    /// Network-hosted music library location is unreachable or unavailable.
+    #[error("network library unavailable '{location}': {reason}")]
+    NetworkUnavailable {
+        /// Remote URL, WebDAV root, or SMB/UNC location.
+        location: String,
+        /// Explanation of failure.
+        reason: String,
+    },
 
     /// SQLite database operation failed.
     #[error("library database error: {0}")]

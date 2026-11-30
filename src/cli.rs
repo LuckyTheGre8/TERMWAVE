@@ -435,6 +435,15 @@ fn execute_play(
             let lower = s.trim().to_ascii_lowercase();
             lower.starts_with("http://") || lower.starts_with("https://")
         });
+    let is_single_network_target = args.files.len() == 1
+        && args.files[0].to_str().is_some_and(|s| {
+            let trimmed = s.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            lower.starts_with("webdav://")
+                || lower.starts_with("webdavs://")
+                || lower.starts_with("smb://")
+                || trimmed.starts_with(r"\\")
+        });
 
     let mut handle_event = |event: PlaybackEvent| match event {
         PlaybackEvent::StateChanged(state) => {
@@ -459,6 +468,15 @@ fn execute_play(
         let url = args.files[0].to_string_lossy();
         crate::audio::play_http_flac_with_controller(
             url.trim(),
+            crate::audio::HttpClientConfig::default(),
+            controller,
+            shutdown,
+            &mut handle_event,
+        )?
+    } else if is_single_network_target {
+        let loc = args.files[0].to_string_lossy();
+        crate::audio::play_network_flac_with_controller(
+            loc.trim(),
             crate::audio::HttpClientConfig::default(),
             controller,
             shutdown,
