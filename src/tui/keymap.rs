@@ -660,4 +660,23 @@ mod tests {
         dispatch_playback_action(TuiAction::ToggleMute, &controller);
         assert!(controller.is_muted());
     }
+
+    #[test]
+    fn ignores_release_and_repeat_key_events_across_platforms() {
+        for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            let mut space = KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE);
+            space.kind = kind;
+            assert_eq!(
+                resolve_key_action(space, FocusRegion::Sidebar, false, false),
+                TuiAction::Noop
+            );
+
+            let mut ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            ctrl_c.kind = kind;
+            assert_eq!(
+                resolve_key_action(ctrl_c, FocusRegion::MainContent, true, true),
+                TuiAction::Noop
+            );
+        }
+    }
 }

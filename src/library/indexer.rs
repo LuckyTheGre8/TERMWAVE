@@ -297,8 +297,23 @@ fn find_moved_track_index(
     Some(first)
 }
 
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = path.to_string_lossy();
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(drive) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(drive);
+        }
+    }
+    path
+}
+
 fn normalize_path_buf(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_windows_verbatim_prefix(resolved)
 }
 
 fn normalize_path_string(path: &Path) -> String {
@@ -306,7 +321,10 @@ fn normalize_path_string(path: &Path) -> String {
 }
 
 fn is_under_any_root(path: &Path, normalized_roots: &[PathBuf]) -> bool {
-    normalized_roots.iter().any(|root| path.starts_with(root))
+    let cleaned = strip_windows_verbatim_prefix(path.to_path_buf());
+    normalized_roots
+        .iter()
+        .any(|root| cleaned.starts_with(root))
 }
 
 fn system_time_to_unix_secs(time: Option<SystemTime>) -> Option<i64> {
@@ -523,5 +541,23 @@ mod tests {
         assert_eq!(db.count_tracks().unwrap(), 1);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strip_verbatim_preserves_clean_native_paths() {
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                strip_windows_verbatim_prefix(PathBuf::from(r"\\?\C:\Music\track.flac")),
+                PathBuf::from(r"C:\Music\track.flac")
+            );
+            assert_eq!(
+                strip_windows_verbatim_prefix(PathBuf::from(r"\\?\UNC\nas\share\track.flac")),
+                PathBuf::from(r"\\nas\share\track.flac")
+            );
+        }
+
+        let clean = PathBuf::from("music/album/01.flac");
+        assert_eq!(strip_windows_verbatim_prefix(clean.clone()), clean);
     }
 }

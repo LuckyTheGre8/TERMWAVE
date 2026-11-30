@@ -333,4 +333,30 @@ mod tests {
         assert!(!lines.is_empty());
         assert!(lines.iter().any(|l| l.contains("No Artwork")));
     }
+
+    #[test]
+    fn supports_cross_platform_terminal_profiles_and_safe_fallback() {
+        // Unsupported or multiplexer environments fall back safely to textual placeholder.
+        for (prog, term) in [
+            (None, Some("linux")),
+            (None, Some("tmux-256color")),
+            (None, Some("screen-256color")),
+            (None, Some("alacritty")),
+            (Some("WindowsTerminal"), Some("xterm-256color")),
+            (Some("vscode"), None),
+            (None, None),
+        ] {
+            assert_eq!(
+                detect_protocol_from_env(prog, term, false),
+                TerminalImageProtocol::TextPlaceholder,
+                "prog={prog:?}, term={term:?}"
+            );
+        }
+
+        // Git Bash / mintty on Windows & WezTerm cross-platform select iTerm2 protocol.
+        assert_eq!(
+            detect_protocol_from_env(Some("mintty"), Some("xterm-256color"), false),
+            TerminalImageProtocol::ITerm2
+        );
+    }
 }

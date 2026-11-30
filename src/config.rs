@@ -498,23 +498,51 @@ impl AppConfig {
 
     /// Returns the platform-appropriate default configuration file path.
     pub fn default_config_path() -> PathBuf {
-        #[cfg(target_os = "windows")]
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("termwave").join("config.toml");
-        }
+        resolve_config_path(
+            std::env::var_os("APPDATA").as_deref(),
+            std::env::var_os("USERPROFILE").as_deref(),
+            std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+            std::env::var_os("HOME").as_deref(),
+            cfg!(target_os = "windows"),
+        )
+    }
+}
 
-        #[cfg(not(target_os = "windows"))]
-        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-            return PathBuf::from(xdg).join("termwave").join("config.toml");
-        } else if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home)
+fn non_empty_env(val: Option<&std::ffi::OsStr>) -> Option<&std::ffi::OsStr> {
+    val.filter(|v| !v.is_empty() && !v.to_string_lossy().trim().is_empty())
+}
+
+fn resolve_config_path(
+    appdata: Option<&std::ffi::OsStr>,
+    userprofile: Option<&std::ffi::OsStr>,
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+    is_windows: bool,
+) -> PathBuf {
+    if is_windows {
+        if let Some(dir) = non_empty_env(appdata) {
+            return PathBuf::from(dir).join("termwave").join("config.toml");
+        }
+        if let Some(profile) = non_empty_env(userprofile) {
+            return PathBuf::from(profile)
                 .join(".config")
                 .join("termwave")
                 .join("config.toml");
         }
-
-        PathBuf::from("termwave.toml")
+        return PathBuf::from("termwave.toml");
     }
+
+    if let Some(xdg) = non_empty_env(xdg_config_home) {
+        return PathBuf::from(xdg).join("termwave").join("config.toml");
+    }
+    if let Some(home_dir) = non_empty_env(home) {
+        return PathBuf::from(home_dir)
+            .join(".config")
+            .join("termwave")
+            .join("config.toml");
+    }
+
+    PathBuf::from("termwave.toml")
 }
 
 #[cfg(test)]
@@ -569,5 +597,72 @@ mod tests {
         let mut cfg3 = AppConfig::default();
         cfg3.playback.default_volume_percent = 120;
         assert!(matches!(cfg3.validate(), Err(ConfigError::Invalid(_))));
+    }
+
+    #[test]
+    fn resolves_windows_and_linux_config_paths_and_ignores_empty_env_vars() {
+        use std::ffi::OsStr;
+
+        // Windows resolution: prefers non-empty APPDATA, falls back to USERPROFILE, then local file.
+        assert_eq!(
+            resolve_config_path(
+                Some(OsStr::new(r"C:\Users\alice\AppData\Roaming")),
+                Some(OsStr::new(r"C:\Users\alice")),
+                None,
+                None,
+                true,
+            ),
+            PathBuf::from(r"C:\Users\alice\AppData\Roaming")
+                .join("termwave")
+                .join("config.toml")
+        );
+        assert_eq!(
+            resolve_config_path(
+                Some(OsStr::new("")),
+                Some(OsStr::new(r"C:\Users\alice")),
+                None,
+                None,
+                true,
+            ),
+            PathBuf::from(r"C:\Users\alice")
+                .join(".config")
+                .join("termwave")
+                .join("config.toml")
+        );
+        assert_eq!(
+            resolve_config_path(None, None, None, None, true),
+            PathBuf::from("termwave.toml")
+        );
+
+        // Linux / Unix resolution: prefers non-empty XDG_CONFIG_HOME, falls back to HOME/.config.
+        assert_eq!(
+            resolve_config_path(
+                None,
+                None,
+                Some(OsStr::new("/home/alice/.xdg")),
+                Some(OsStr::new("/home/alice")),
+                false,
+            ),
+            PathBuf::from("/home/alice/.xdg")
+                .join("termwave")
+                .join("config.toml")
+        );
+        assert_eq!(
+            resolve_config_path(
+                None,
+                None,
+                Some(OsStr::new("   ")),
+                Some(OsStr::new("/home/alice")),
+                false,
+            ),
+            PathBuf::from("/home/alice")
+                .join(".config")
+                .join("termwave")
+                .join("config.toml")
+        );
+        assert_eq!(
+            resolve_config_path(None, None, None, None, false),
+            PathBuf::from("termwave.toml")
+        );
     }
 }

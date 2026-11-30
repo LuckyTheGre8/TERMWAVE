@@ -39,6 +39,13 @@ impl fmt::Display for OutputBackend {
     }
 }
 
+impl OutputBackend {
+    /// Returns `true` if this backend is compiled and supported on the current OS.
+    pub fn is_supported_on_current_platform(self) -> bool {
+        available_output_backends().contains(&self)
+    }
+}
+
 /// Audio output sharing / rate-matching mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -275,6 +282,14 @@ impl AudioOutput {
             } else {
                 return Err(AudioError::NoOutputDevice);
             }
+        } else if backend != OutputBackend::Auto {
+            let default_dev = host
+                .default_output_device()
+                .ok_or(AudioError::NoOutputDevice)?;
+            let actual_name = default_dev.description().map(|d| d.name().to_string()).ok();
+            let sink = open_named_sink_with_callback(default_dev, error_sink)
+                .map_err(map_device_sink_error)?;
+            (actual_name, sink)
         } else {
             let detected_name = detect_default_output_device().ok();
             let sink = match error_sink {
@@ -773,6 +788,81 @@ mod tests {
             assert!(!caps.device_name.is_empty());
             assert!(!caps.supported_sample_rates_hz.is_empty());
             assert!(!caps.hardware_exclusive_verified);
+        }
+    }
+
+    #[test]
+    fn validates_platform_audio_backend_selection_and_unsupported_errors() {
+        let supported = available_output_backends();
+        assert!(OutputBackend::Auto.is_supported_on_current_platform());
+
+        #[cfg(target_os = "windows")]
+        {
+            assert!(supported.contains(&OutputBackend::Wasapi));
+            assert!(OutputBackend::Wasapi.is_supported_on_current_platform());
+            assert!(!OutputBackend::Alsa.is_supported_on_current_platform());
+            assert!(!OutputBackend::Jack.is_supported_on_current_platform());
+
+            for unsupported in [OutputBackend::Alsa, OutputBackend::Jack] {
+                assert!(matches!(
+                    AudioOutput::open_configured(
+                        None,
+                        unsupported,
+                        OutputMode::Shared,
+                        None,
+                        None,
+                        None
+                    ),
+                    Err(AudioError::Backend(_))
+                ));
+                assert!(matches!(
+                    query_device_capabilities(None, unsupported),
+                    Err(AudioError::Backend(_))
+                ));
+            }
+
+            match AudioOutput::open_configured(
+                None,
+                OutputBackend::Wasapi,
+                OutputMode::Shared,
+                None,
+                None,
+                None,
+            ) {
+                Ok(out) => assert_eq!(out.device_info().backend, "WASAPI"),
+                Err(AudioError::NoOutputDevice) => {}
+                Err(other) => panic!("unexpected WASAPI error: {other}"),
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!OutputBackend::Wasapi.is_supported_on_current_platform());
+            assert!(matches!(
+                AudioOutput::open_configured(
+                    None,
+                    OutputBackend::Wasapi,
+                    OutputMode::Shared,
+                    None,
+                    None,
+                    None
+                ),
+                Err(AudioError::Backend(_))
+            ));
+            if supported.contains(&OutputBackend::Alsa) {
+                match AudioOutput::open_configured(
+                    None,
+                    OutputBackend::Alsa,
+                    OutputMode::Shared,
+                    None,
+                    None,
+                    None,
+                ) {
+                    Ok(out) => assert!(out.device_info().backend.contains("ALSA")),
+                    Err(AudioError::NoOutputDevice) => {}
+                    Err(other) => panic!("unexpected ALSA error: {other}"),
+                }
+            }
         }
     }
 }
