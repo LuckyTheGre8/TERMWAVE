@@ -1585,6 +1585,52 @@ impl PlaybackController {
         Ok(true)
     }
 
+    fn append_gapless_source(&self, source: ChannelAudioSource) -> bool {
+        let inner = self.lock_inner();
+        if inner.stop_requested
+            || inner.track_switch_requested
+            || inner.state != PlaybackState::Playing
+        {
+            return false;
+        }
+        if let Some(player) = &inner.player {
+            player.append(source);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn promote_gapless_track(
+        &self,
+        info: PlaybackTrackInfo,
+        capabilities: SeekCapabilities,
+        coordinator: Arc<SeekCoordinator>,
+        stop_signal: Arc<AtomicBool>,
+    ) -> bool {
+        let mut inner = self.lock_inner();
+        if inner.stop_requested || inner.track_switch_requested {
+            return false;
+        }
+        let advanced = inner
+            .queue
+            .as_mut()
+            .is_some_and(|q| q.advance_next().is_ok());
+        if !advanced {
+            return false;
+        }
+        inner.track_info = Some(info);
+        inner.last_error = None;
+        inner.refresh_replay_gain();
+        inner.seek_capabilities = capabilities;
+        inner.seek_coordinator = Some(coordinator);
+        inner.stop_signal = Some(stop_signal);
+        inner.accumulated_elapsed = Duration::ZERO;
+        inner.active_since = Some(Instant::now());
+        self.commit_and_notify(inner);
+        true
+    }
+
     fn drain_pending_events(&self, on_event: &mut impl FnMut(PlaybackEvent)) {
         loop {
             let next = {
@@ -2078,6 +2124,7 @@ fn play_single_queue_track(
         }
     };
 
+    let source_finished = Arc::new(AtomicBool::new(false));
     let source = ChannelAudioSource::new(
         first_chunk,
         rx,
@@ -2088,7 +2135,8 @@ fn play_single_queue_track(
         controller.replay_gain_bits_handle(),
         controller.shared_eq_handle(),
         controller.sample_tap(),
-    );
+    )
+    .with_finished_flag(Arc::clone(&source_finished));
 
     let player = Player::connect_new(output.mixer());
     player.append(source);
@@ -2133,10 +2181,119 @@ fn play_single_queue_track(
         shutdown,
         stop_decoder,
         decoder_done,
+        source_finished,
         seek_coordinator,
         shared_error,
         on_event,
     )
+}
+
+struct QueuedGaplessTrack {
+    track_info: PlaybackTrackInfo,
+    stream_info: AudioStreamInfo,
+    channels: ChannelCount,
+    sample_rate: SampleRate,
+    decoder_handle: JoinHandle<()>,
+    stop_decoder: Arc<AtomicBool>,
+    decoder_done: Arc<AtomicBool>,
+    source_finished: Arc<AtomicBool>,
+    seek_coordinator: Arc<SeekCoordinator>,
+}
+
+fn try_prepare_gapless_next(
+    controller: &PlaybackController,
+    current_stream: &AudioStreamInfo,
+    output_info: &OutputDeviceInfo,
+    shared_error: &Arc<Mutex<Option<AudioError>>>,
+    shutdown: &AtomicBool,
+) -> Option<QueuedGaplessTrack> {
+    let next_path = controller.peek_next_track()?;
+    let preloaded = controller.take_preloaded_track_if_matches(&next_path)?;
+
+    // In Exclusive mode, differing sample rates/channels require reopening the output device.
+    if controller.output_mode() == OutputMode::Exclusive
+        && !preloaded.is_format_compatible(current_stream)
+    {
+        // Re-store preloaded track for the upcoming SwitchTrack path.
+        let _ = controller.preload_next_track();
+        return None;
+    }
+
+    let file = preloaded.file;
+    let decoder = preloaded.decoder;
+    let stream_info = preloaded.stream_info;
+    let metadata = preloaded.metadata;
+
+    let channels = NonZeroU16::new(stream_info.channels)?;
+    let sample_rate = NonZeroU32::new(stream_info.sample_rate)?;
+
+    let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(PACKET_CHANNEL_CAPACITY);
+    let stop_decoder = Arc::new(AtomicBool::new(false));
+    let decoder_done = Arc::new(AtomicBool::new(false));
+    let seek_coordinator = Arc::new(SeekCoordinator::new());
+
+    let decoder_handle = spawn_decoder_worker(
+        decoder,
+        tx,
+        Arc::clone(&stop_decoder),
+        Arc::clone(&decoder_done),
+        Arc::clone(shared_error),
+        Arc::clone(&seek_coordinator),
+        Arc::clone(&controller.shared),
+    );
+
+    let first_chunk = match wait_for_initial_chunk(
+        &rx,
+        controller,
+        shutdown,
+        &stop_decoder,
+        &decoder_done,
+        shared_error,
+    ) {
+        Ok(Some(chunk)) => chunk,
+        _ => {
+            join_decoder_worker(decoder_handle, &stop_decoder, Some(&seek_coordinator));
+            return None;
+        }
+    };
+
+    let source_finished = Arc::new(AtomicBool::new(false));
+    let source = ChannelAudioSource::new(
+        first_chunk,
+        rx,
+        channels,
+        sample_rate,
+        stream_info.duration,
+        Arc::clone(&decoder_done),
+        controller.replay_gain_bits_handle(),
+        controller.shared_eq_handle(),
+        controller.sample_tap(),
+    )
+    .with_finished_flag(Arc::clone(&source_finished));
+
+    if !controller.append_gapless_source(source) {
+        join_decoder_worker(decoder_handle, &stop_decoder, Some(&seek_coordinator));
+        return None;
+    }
+
+    let track_info = PlaybackTrackInfo {
+        file,
+        stream: stream_info.clone(),
+        output: output_info.clone(),
+        metadata,
+    };
+
+    Some(QueuedGaplessTrack {
+        track_info,
+        stream_info,
+        channels,
+        sample_rate,
+        decoder_handle,
+        stop_decoder,
+        decoder_done,
+        source_finished,
+        seek_coordinator,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2144,29 +2301,45 @@ fn wait_for_playback(
     controller: &PlaybackController,
     output: AudioOutput,
     shared_output: &mut Option<AudioOutput>,
-    decoder_handle: JoinHandle<()>,
-    channels: ChannelCount,
-    sample_rate: SampleRate,
-    stream_info: AudioStreamInfo,
+    mut decoder_handle: JoinHandle<()>,
+    mut channels: ChannelCount,
+    mut sample_rate: SampleRate,
+    mut stream_info: AudioStreamInfo,
     output_info: OutputDeviceInfo,
     shutdown: &AtomicBool,
-    stop_decoder: Arc<AtomicBool>,
+    mut stop_decoder: Arc<AtomicBool>,
     mut decoder_done: Arc<AtomicBool>,
-    seek_coordinator: Arc<SeekCoordinator>,
+    mut source_finished: Arc<AtomicBool>,
+    mut seek_coordinator: Arc<SeekCoordinator>,
     shared_error: Arc<Mutex<Option<AudioError>>>,
     on_event: &mut impl FnMut(PlaybackEvent),
 ) -> Result<TrackWaitOutcome, AudioError> {
     let mut next_preloaded = false;
+    let mut queued_gapless: Option<QueuedGaplessTrack> = None;
 
     loop {
         if let Some(new_done) =
             controller.complete_ready_seek_if_any(channels, sample_rate, stream_info.duration)
         {
             decoder_done = new_done;
+            if let Some(next) = queued_gapless.take() {
+                join_decoder_worker(
+                    next.decoder_handle,
+                    &next.stop_decoder,
+                    Some(&next.seek_coordinator),
+                );
+            }
         }
         controller.drain_pending_events(on_event);
 
         if should_stop_now(controller, shutdown) {
+            if let Some(next) = queued_gapless.take() {
+                join_decoder_worker(
+                    next.decoder_handle,
+                    &next.stop_decoder,
+                    Some(&next.seek_coordinator),
+                );
+            }
             return Ok(TrackWaitOutcome::Stopped(finish_with_stop(
                 controller,
                 Some(output),
@@ -2180,12 +2353,26 @@ fn wait_for_playback(
         }
 
         if controller.take_track_switch() {
+            if let Some(next) = queued_gapless.take() {
+                join_decoder_worker(
+                    next.decoder_handle,
+                    &next.stop_decoder,
+                    Some(&next.seek_coordinator),
+                );
+            }
             *shared_output = Some(output);
             join_decoder_worker(decoder_handle, &stop_decoder, Some(&seek_coordinator));
             return Ok(TrackWaitOutcome::SwitchTrack);
         }
 
         if let Some(err) = take_shared_error(&shared_error) {
+            if let Some(next) = queued_gapless.take() {
+                join_decoder_worker(
+                    next.decoder_handle,
+                    &next.stop_decoder,
+                    Some(&next.seek_coordinator),
+                );
+            }
             controller.fail_active(err.to_string());
             drop(output);
             join_decoder_worker(decoder_handle, &stop_decoder, Some(&seek_coordinator));
@@ -2195,17 +2382,67 @@ fn wait_for_playback(
         }
 
         if !next_preloaded
+            && queued_gapless.is_none()
             && !controller.is_next_track_preloaded()
             && controller.peek_next_track().is_some()
+            && let Ok(true) = controller.preload_next_track()
         {
-            if let Ok(true) = controller.preload_next_track() {
-                next_preloaded = true;
+            next_preloaded = true;
+        }
+
+        if queued_gapless.is_none()
+            && decoder_done.load(Ordering::Acquire)
+            && controller.is_next_track_preloaded()
+            && !controller.is_switch_or_stop_requested(shutdown)
+        {
+            queued_gapless = try_prepare_gapless_next(
+                controller,
+                &stream_info,
+                &output_info,
+                &shared_error,
+                shutdown,
+            );
+        }
+
+        if source_finished.load(Ordering::Acquire)
+            && let Some(next) = queued_gapless.take()
+        {
+            let next_caps = SeekCapabilities {
+                is_seekable: next.stream_info.seekable,
+                duration: next.stream_info.duration,
+            };
+            if controller.promote_gapless_track(
+                next.track_info.clone(),
+                next_caps,
+                Arc::clone(&next.seek_coordinator),
+                Arc::clone(&next.stop_decoder),
+            ) {
+                join_decoder_worker(decoder_handle, &stop_decoder, Some(&seek_coordinator));
+                on_event(PlaybackEvent::TrackLoaded(next.track_info));
+                decoder_handle = next.decoder_handle;
+                channels = next.channels;
+                sample_rate = next.sample_rate;
+                stream_info = next.stream_info;
+                stop_decoder = next.stop_decoder;
+                decoder_done = next.decoder_done;
+                source_finished = next.source_finished;
+                seek_coordinator = next.seek_coordinator;
+                next_preloaded = false;
+                continue;
+            } else {
+                join_decoder_worker(
+                    next.decoder_handle,
+                    &next.stop_decoder,
+                    Some(&next.seek_coordinator),
+                );
             }
         }
 
         if controller.is_ready_to_finish_playing() && decoder_done.load(Ordering::Acquire) {
-            // Allow the hardware ring buffer a brief drain window unless interrupted.
-            if !controller.is_switch_or_stop_requested(shutdown) {
+            if queued_gapless.is_none()
+                && controller.peek_next_track().is_none()
+                && !controller.is_switch_or_stop_requested(shutdown)
+            {
                 controller.wait_poll_or_event(Duration::from_millis(50));
             }
             if let Some(new_done) =
@@ -2216,6 +2453,13 @@ fn wait_for_playback(
             controller.drain_pending_events(on_event);
 
             if should_stop_now(controller, shutdown) {
+                if let Some(next) = queued_gapless.take() {
+                    join_decoder_worker(
+                        next.decoder_handle,
+                        &next.stop_decoder,
+                        Some(&next.seek_coordinator),
+                    );
+                }
                 return Ok(TrackWaitOutcome::Stopped(finish_with_stop(
                     controller,
                     Some(output),
@@ -2229,12 +2473,26 @@ fn wait_for_playback(
             }
 
             if controller.take_track_switch() {
+                if let Some(next) = queued_gapless.take() {
+                    join_decoder_worker(
+                        next.decoder_handle,
+                        &next.stop_decoder,
+                        Some(&next.seek_coordinator),
+                    );
+                }
                 *shared_output = Some(output);
                 join_decoder_worker(decoder_handle, &stop_decoder, Some(&seek_coordinator));
                 return Ok(TrackWaitOutcome::SwitchTrack);
             }
 
             if let Some(err) = take_shared_error(&shared_error) {
+                if let Some(next) = queued_gapless.take() {
+                    join_decoder_worker(
+                        next.decoder_handle,
+                        &next.stop_decoder,
+                        Some(&next.seek_coordinator),
+                    );
+                }
                 controller.fail_active(err.to_string());
                 drop(output);
                 join_decoder_worker(decoder_handle, &stop_decoder, Some(&seek_coordinator));
@@ -2512,6 +2770,7 @@ struct ChannelAudioSource {
     eq_revision: u64,
     equalizer: EqualizerProcessor,
     sample_tap: Arc<AudioSampleTap>,
+    source_finished: Arc<AtomicBool>,
 }
 
 impl ChannelAudioSource {
@@ -2546,7 +2805,13 @@ impl ChannelAudioSource {
             eq_revision,
             equalizer,
             sample_tap,
+            source_finished: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn with_finished_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.source_finished = flag;
+        self
     }
 }
 
@@ -2595,9 +2860,13 @@ impl Iterator for ChannelAudioSource {
                     self.current_chunk = chunk;
                     self.offset = 0;
                 }
-                Err(TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Disconnected) => {
+                    self.source_finished.store(true, Ordering::Release);
+                    return None;
+                }
                 Err(TryRecvError::Empty) => {
                     if self.decoder_done.load(Ordering::Acquire) {
+                        self.source_finished.store(true, Ordering::Release);
                         return None;
                     }
                     // Emit a full silent frame to preserve channel alignment.
@@ -3497,5 +3766,34 @@ mod tests {
         controller.set_state_for_test(PlaybackState::Playing);
         controller.stop().unwrap();
         assert!(!controller.is_next_track_preloaded());
+    }
+
+    #[test]
+    fn channel_audio_source_marks_finished_flag_on_exhaustion() {
+        let (_tx, rx) = mpsc::sync_channel(2);
+        let done = Arc::new(AtomicBool::new(true));
+        let finished = Arc::new(AtomicBool::new(false));
+        let channels = NonZeroU16::new(2).unwrap();
+        let rate = NonZeroU32::new(44_100).unwrap();
+
+        let mut src = ChannelAudioSource::new(
+            vec![0.25, -0.25],
+            rx,
+            channels,
+            rate,
+            None,
+            done,
+            Arc::new(AtomicU32::new(1.0_f32.to_bits())),
+            Arc::new(SharedEqualizerState::default()),
+            Arc::new(AudioSampleTap::new(false)),
+        )
+        .with_finished_flag(Arc::clone(&finished));
+
+        assert!(!finished.load(Ordering::Acquire));
+        assert_eq!(src.next(), Some(0.25));
+        assert_eq!(src.next(), Some(-0.25));
+        assert!(!finished.load(Ordering::Acquire));
+        assert_eq!(src.next(), None);
+        assert!(finished.load(Ordering::Acquire));
     }
 }

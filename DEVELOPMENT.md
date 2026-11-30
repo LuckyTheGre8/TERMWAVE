@@ -1,8 +1,8 @@
 # Termwave Development Log & Feature Inventory
 
 **Last Updated:** 2026-11-30  
-**Current Roadmap Position:** Phase 40 / 57 (Stage 5 — Advanced Audio Features)  
-**Latest Commit:** Phase 40 (`feat: add platform-specific exclusive output support`)
+**Current Roadmap Position:** Phase 41 / 57 (Stage 5 / Milestone 5 Complete)  
+**Latest Commit:** Phase 41 (`feat: implement gapless track transitions`)
 
 ---
 
@@ -15,11 +15,12 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 - **Milestone 2 — Functional Audio Engine** (Stage 2, Phases 09–15): Complete
 - **Milestone 3 — Persistent Music Library** (Stage 3, Phases 16–23): Complete
 - **Milestone 4 — Full Interactive Terminal Music Player** (Stage 4, Phases 24–33): Complete
+- **Milestone 5 — Advanced Hi-Fi Audio Player** (Stage 5, Phases 34–41): Complete
 
 ### Verification Baseline
 - `cargo fmt --check`: Passing
 - `cargo clippy --all-targets -- -D warnings`: 0 warnings
-- `cargo test`: **181 tests passing** (146 unit tests, 11 `flac_decoding` integration tests, 24 `playback_pipeline` integration tests)
+- `cargo test`: **183 tests passing** (147 unit tests, 11 `flac_decoding` integration tests, 25 `playback_pipeline` integration tests)
 - `cargo doc --no-deps`: Clean
 - `cargo build` & `cargo build --release`: Clean
 
@@ -85,7 +86,8 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 | **37** | Equalizer | `b0a5769` `feat: add configurable equalizer` | Added 10-band ISO graphic equalizer (`src/audio/equalizer.rs`, `EqualizerConfig`, `EqualizerPreset`, `EqualizerProcessor` with RBJ peaking biquads, disabled/flat by default), real-time lock-free revision updates in `ChannelAudioSource`, `PlaybackConfig` persistence, and `EQ:` status in `NowPlayingInfo`. |
 | **38** | Audio visualizer | `feat: add real-time spectrum visualizer` | Added `src/audio/visualizer.rs` (lock-free `AudioSampleTap` ring buffer, off-callback radix-2 FFT `SpectrumAnalyzer`, `VisualizerConfig` / `VisualizerStyle`), TUI `update_visualizer` throttling, `Home` spectrum bar rendering, and `PlaybackConfig` persistence. |
 | **39** | Audio device selection | `181c429` `feat: support output device selection` | Added `enumerate_output_devices`, `AudioDeviceDescriptor`, `AudioOutput::open_device` / `open_device_with_error_sink`, and `is_device_still_available` (`src/audio/output.rs`); `PlaybackController` device preference & disconnection checks (`src/audio/playback.rs`), `PlaybackConfig::output_device` persistence, and `termwave devices` / `play --device` CLI support. |
-| **40** | Exclusive output investigation | `feat: add platform-specific exclusive output support` | Added `OutputBackend`, `OutputMode` (`Shared` fallback), `OutputCapabilities` probing (`query_device_capabilities`, `available_output_backends`), `AudioOutput::open_configured`, resampling detection, `PlaybackConfig` persistence, and `docs/EXCLUSIVE_OUTPUT.md`. |
+| **40** | Exclusive output investigation | `6b32272` `feat: add platform-specific exclusive output support` | Added `OutputBackend`, `OutputMode` (`Shared` fallback), `OutputCapabilities` probing (`query_device_capabilities`, `available_output_backends`), `AudioOutput::open_configured`, resampling detection, `PlaybackConfig` persistence, and `docs/EXCLUSIVE_OUTPUT.md`. |
+| **41** | Gapless playback | `feat: implement gapless track transitions` | Added `ChannelAudioSource` `source_finished` handoff, `try_prepare_gapless_next` / `append_gapless_source` / `promote_gapless_track` (`src/audio/playback.rs`), eliminated inter-track drain sleep, handled differing sample rates/channels, and added `gapless_transitions_across_matching_and_differing_flac_formats`. |
 
 ---
 
