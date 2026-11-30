@@ -951,4 +951,93 @@ mod tests {
         let err = LocalFileSource::open(missing).unwrap_err();
         assert!(matches!(err, AudioError::FileNotFound { .. }));
     }
+
+    #[test]
+    fn seek_behavior_labels_and_capabilities_seek_indicators() {
+        assert_eq!(SeekBehavior::RandomAccess.as_label(), "Seekable");
+        assert_eq!(SeekBehavior::ForwardOnly.as_label(), "Forward-Seekable");
+        assert_eq!(SeekBehavior::NonSeekable.as_label(), "Non-Seekable");
+
+        let local_caps = SourceCapabilities::local_file(Some(4096));
+        assert_eq!(local_caps.seek_indicator(), "Seekable");
+
+        let remote_seekable = SourceCapabilities::streaming()
+            .with_seek_behavior(SeekBehavior::RandomAccess)
+            .with_content_length(8192);
+        assert!(remote_seekable.can_seek());
+        assert_eq!(remote_seekable.seek_indicator(), "Seekable (Range)");
+        assert_eq!(remote_seekable.content_length, Some(8192));
+
+        let forward_only =
+            SourceCapabilities::streaming().with_seek_behavior(SeekBehavior::ForwardOnly);
+        assert!(!forward_only.is_seekable);
+        assert!(!forward_only.can_seek());
+        assert!(forward_only.can_seek_forward());
+        assert!(!forward_only.can_seek_backward());
+        assert_eq!(forward_only.seek_indicator(), "Forward-Seekable");
+
+        let toggled = local_caps.seekable(false);
+        assert_eq!(toggled.seek_behavior, SeekBehavior::NonSeekable);
+        assert_eq!(toggled.seek_indicator(), "Non-Seekable (Stream)");
+    }
+
+    #[test]
+    fn sources_handle_zero_byte_reads_and_relative_seeks() {
+        let mut mem = MemoryAudioSource::new("rel_seek", vec![10, 20, 30, 40, 50]);
+        assert_eq!(mem.read(&mut []).unwrap(), 0);
+        assert_eq!(mem.lifecycle_state(), SourceLifecycleState::Open);
+
+        assert_eq!(mem.seek(SeekFrom::End(-2)).unwrap(), 3);
+        let mut tail = [0_u8; 2];
+        assert_eq!(mem.read(&mut tail).unwrap(), 2);
+        assert_eq!(tail, [40, 50]);
+
+        assert_eq!(mem.seek(SeekFrom::Current(-4)).unwrap(), 1);
+        let mut second = [0_u8; 1];
+        assert_eq!(mem.read(&mut second).unwrap(), 1);
+        assert_eq!(second, [20]);
+
+        let desc = mem.descriptor();
+        assert_eq!(desc.id, "rel_seek");
+        assert!(desc.is_local());
+        assert!(desc.is_seekable());
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("sine_16bit_44100_stereo.flac");
+        let validated = validate_audio_file(&fixture).unwrap();
+        let file = File::open(&fixture).unwrap();
+        let mut local = LocalFileSource::from_file_and_validated(file, validated.clone());
+        assert_eq!(local.validated(), &validated);
+        assert_eq!(local.read(&mut []).unwrap(), 0);
+        assert_eq!(local.lifecycle_state(), SourceLifecycleState::Open);
+        assert_eq!(local.seek(SeekFrom::End(0)).unwrap(), validated.size_bytes);
+        let local_desc = local.descriptor();
+        assert_eq!(local_desc.kind, SourceKind::LocalFile);
+        assert_eq!(local_desc.content_length(), Some(validated.size_bytes));
+    }
+
+    #[test]
+    fn non_seekable_source_tracks_eof_and_close_lifecycle() {
+        let cursor = std::io::Cursor::new(vec![7_u8, 8, 9]);
+        let mut source = NonSeekableSource::new("live-radio", cursor);
+
+        assert_eq!(source.descriptor().kind, SourceKind::HttpStream);
+        assert!(!source.is_seekable());
+        assert_eq!(source.byte_len(), None);
+        assert_eq!(source.read(&mut []).unwrap(), 0);
+        assert_eq!(source.lifecycle_state(), SourceLifecycleState::Open);
+
+        let mut buf = [0_u8; 4];
+        assert_eq!(source.read(&mut buf).unwrap(), 3);
+        assert_eq!(&buf[..3], &[7, 8, 9]);
+        assert_eq!(source.lifecycle_state(), SourceLifecycleState::Open);
+
+        assert_eq!(source.read(&mut buf).unwrap(), 0);
+        assert_eq!(source.lifecycle_state(), SourceLifecycleState::EndOfStream);
+
+        source.close().unwrap();
+        assert_eq!(source.lifecycle_state(), SourceLifecycleState::Closed);
+    }
 }

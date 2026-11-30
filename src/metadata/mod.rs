@@ -523,4 +523,90 @@ mod tests {
         assert_eq!(rg.album_gain_db, Some(-6.1));
         assert_eq!(rg.album_peak, Some(0.99));
     }
+
+    #[test]
+    fn display_title_handles_artist_only_and_whitespace_fields() {
+        let meta = TrackMetadata {
+            title: Some("   ".to_string()),
+            artist: Some("Miles Davis".to_string()),
+            ..TrackMetadata::default()
+        };
+        assert_eq!(
+            meta.display_title(Path::new("music/02_so_what.flac")),
+            "02_so_what.flac — Miles Davis"
+        );
+
+        let whitespace_artist = TrackMetadata {
+            title: Some("So What".to_string()),
+            artist: Some("   \t ".to_string()),
+            ..TrackMetadata::default()
+        };
+        assert_eq!(
+            whitespace_artist.display_title(Path::new("music/02_so_what.flac")),
+            "So What"
+        );
+
+        let total_only = TrackMetadata {
+            track_total: Some(12),
+            disc_total: Some(2),
+            ..TrackMetadata::default()
+        };
+        assert_eq!(total_only.formatted_track_number(), None);
+        assert_eq!(total_only.formatted_disc_number(), None);
+    }
+
+    #[test]
+    fn extract_metadata_from_reader_normalizes_whitespace_and_handles_missing_tags() {
+        let raw_flac = std::fs::read(fixture_path("sine_16bit_44100_stereo.flac"))
+            .expect("read clean fixture");
+        let mut cursor = Cursor::new(raw_flac);
+        let meta = extract_metadata_from_reader(&mut cursor).expect("read untagged stream");
+        assert_eq!(meta.title, None);
+        assert_eq!(meta.artist, None);
+        assert_eq!(meta.sample_rate, Some(44_100));
+        assert_eq!(meta.channels, Some(2));
+        assert_eq!(meta.bits_per_sample, Some(16));
+        assert!(!meta.has_artwork);
+
+        assert_eq!(clean_tag_string(Some("   \n\t  ")), None);
+        assert_eq!(
+            clean_tag_string(Some("  Hi-Fi  ")),
+            Some("Hi-Fi".to_string())
+        );
+        assert_eq!(clean_tag_string(None), None);
+    }
+
+    #[test]
+    fn metadata_error_mapping_and_replay_gain_boundaries() {
+        assert!(ReplayGainMetadata::default().is_empty());
+        let non_empty_rg = ReplayGainMetadata {
+            album_peak: Some(0.99),
+            ..ReplayGainMetadata::default()
+        };
+        assert!(!non_empty_rg.is_empty());
+
+        // ReplayGain boundaries
+        assert_eq!(parse_replay_gain_db("-60.0 dB"), Some(-60.0));
+        assert_eq!(parse_replay_gain_db("+60.0 DB"), Some(60.0));
+        assert_eq!(parse_replay_gain_db("-60.01 dB"), None);
+        assert_eq!(parse_replay_gain_db("60.01 dB"), None);
+        assert_eq!(parse_replay_gain_db("inf"), None);
+
+        assert_eq!(parse_replay_gain_peak("0.0"), Some(0.0));
+        assert_eq!(parse_replay_gain_peak("16.0"), Some(16.0));
+        assert_eq!(parse_replay_gain_peak("16.01"), None);
+        assert_eq!(parse_replay_gain_peak("nan"), None);
+
+        let path = Path::new("protected/song.flac");
+        let perm = map_io_error(
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            path,
+        );
+        assert!(matches!(perm, MetadataError::PermissionDenied { .. }));
+        assert!(perm.to_string().contains("permission denied"));
+
+        let other = map_io_error(std::io::Error::other("disk hiccup"), path);
+        assert!(matches!(other, MetadataError::Io(_)));
+        assert!(other.to_string().contains("disk hiccup"));
+    }
 }

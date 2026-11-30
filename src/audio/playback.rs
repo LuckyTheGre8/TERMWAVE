@@ -4160,4 +4160,84 @@ mod tests {
         controller.pause().unwrap();
         assert_eq!(controller.state(), PlaybackState::Paused);
     }
+
+    #[test]
+    fn controller_stop_clears_error_state_seek_requests_and_blocks_buffering_from_stopped() {
+        let controller = PlaybackController::new();
+        assert!(!controller.enter_buffering().unwrap());
+        assert!(!controller.exit_buffering().unwrap());
+
+        controller.begin_loading().unwrap();
+        let coord = Arc::new(SeekCoordinator::new());
+        controller.set_track_seek_context(
+            SeekCapabilities {
+                is_seekable: true,
+                duration: Some(Duration::from_secs(30)),
+            },
+            Arc::clone(&coord),
+        );
+        controller.set_state_for_test(PlaybackState::Paused);
+
+        // Seeking from Paused transitions to Seeking and records pending request
+        let landed = controller.seek(Duration::from_secs(12)).unwrap();
+        assert_eq!(landed, Duration::from_secs(12));
+        assert_eq!(controller.state(), PlaybackState::Seeking);
+        assert_eq!(controller.position(), Duration::from_secs(12));
+        assert!(coord.state.lock().unwrap().pending_seek.is_some());
+
+        // Stopping while Seeking clears pending seek request and resets to Stopped
+        controller.stop().unwrap();
+        assert_eq!(controller.state(), PlaybackState::Stopped);
+        assert_eq!(controller.position(), Duration::ZERO);
+        assert!(coord.state.lock().unwrap().pending_seek.is_none());
+
+        // Navigating to next track from Paused transitions cleanly to Loading
+        let queue_ctrl = PlaybackController::new();
+        queue_ctrl
+            .begin_loading_with_queue(TrackQueue::new(vec![
+                PathBuf::from("one.flac"),
+                PathBuf::from("two.flac"),
+            ]))
+            .unwrap();
+        queue_ctrl.set_state_for_test(PlaybackState::Paused);
+        assert_eq!(queue_ctrl.next_track().unwrap(), PathBuf::from("two.flac"));
+        assert_eq!(queue_ctrl.state(), PlaybackState::Loading);
+
+        // Fail from Loading/active playback, then stop() clears last_error and resets to Stopped
+        queue_ctrl.fail_active("device unplugged");
+        assert_eq!(queue_ctrl.state(), PlaybackState::Error);
+        assert_eq!(queue_ctrl.last_error().as_deref(), Some("device unplugged"));
+        queue_ctrl.stop().unwrap();
+        assert_eq!(queue_ctrl.state(), PlaybackState::Stopped);
+        assert_eq!(queue_ctrl.last_error(), None);
+        assert_eq!(queue_ctrl.position(), Duration::ZERO);
+    }
+
+    #[test]
+    fn controller_output_preferences_and_replay_gain_cycle() {
+        use crate::audio::ReplayGainMode;
+
+        let controller = PlaybackController::new();
+        assert_eq!(controller.output_backend(), OutputBackend::Auto);
+        assert_eq!(controller.output_mode(), OutputMode::Shared);
+
+        controller.set_output_backend(OutputBackend::Wasapi);
+        controller.set_output_mode(OutputMode::Exclusive);
+        assert_eq!(controller.output_backend(), OutputBackend::Wasapi);
+        assert_eq!(controller.output_mode(), OutputMode::Exclusive);
+
+        let snap = controller.snapshot();
+        assert_eq!(snap.output_backend, OutputBackend::Wasapi);
+        assert_eq!(snap.output_mode, OutputMode::Exclusive);
+
+        // ReplayGain cycles deterministically and updates snapshot
+        let initial_rg = controller.replay_gain_config();
+        assert_eq!(initial_rg.mode, ReplayGainMode::Off);
+        controller.cycle_replay_gain_mode();
+        assert_eq!(controller.replay_gain_config().mode, ReplayGainMode::Track);
+        controller.cycle_replay_gain_mode();
+        assert_eq!(controller.replay_gain_config().mode, ReplayGainMode::Album);
+        controller.cycle_replay_gain_mode();
+        assert_eq!(controller.replay_gain_config().mode, ReplayGainMode::Off);
+    }
 }

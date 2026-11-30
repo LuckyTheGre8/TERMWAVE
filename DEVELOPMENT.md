@@ -1,8 +1,8 @@
 # Termwave Development Log & Feature Inventory
 
 **Last Updated:** 2026-12-01  
-**Current Roadmap Position:** Phase 48 / 57 (Stage 6 / Milestone 6 Complete)  
-**Latest Commit:** Phase 48 (`feat: support network music libraries`)
+**Current Roadmap Position:** Phase 49 / 57 (Stage 7: Reliability, Performance and Release)  
+**Latest Commit:** Phase 49 (`test: expand audio engine test coverage`)
 
 ---
 
@@ -21,7 +21,7 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 ### Verification Baseline
 - `cargo fmt --check`: Passing
 - `cargo clippy --all-targets -- -D warnings`: 0 warnings
-- `cargo test`: **229 tests passing** (185 unit tests, 16 `flac_decoding` integration tests, 28 `playback_pipeline` integration tests)
+- `cargo test`: **245 tests passing** (201 unit tests, 16 `flac_decoding` integration tests, 28 `playback_pipeline` integration tests)
 - `cargo doc --no-deps`: Clean
 - `cargo build` & `cargo build --release`: Clean
 
@@ -100,7 +100,13 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 | **45** | Remote FLAC decoding | `78ecfdf` `feat: support remote FLAC playback` | Connected `HttpStreamSource` to `FlacDecoder` & `PlaybackController` (`play_http_flac`, `play_http_flac_with_controller`, `HttpStreamSource::into_decoder_and_metadata`), added Symphonia stream-header `TrackMetadata` extraction & `MetadataAvailability` validation, enabled progressive decoding before complete download, routed HTTP/HTTPS URLs in `termwave play`, and tested with >1 MiB remote FLAC streams. |
 | **46** | HTTP seeking | `1d87b70` `feat: support remote audio seeking` | Implemented HTTP `Range` support detection (`RangeSupport`, `Accept-Ranges: bytes`, `probe_range_support`), `206 Partial Content` range-based `Seek` on `HttpStreamSource` (including `Content-Range` verification & ignored-`Range` `200 OK` rejection), non-range stream fallback, and explicit seeking capability indicators (`SourceCapabilities::seek_indicator`, `NowPlayingInfo::seek_status_label`, CLI & TUI footer). |
 | **47** | Network recovery | `84a2267` `feat: add streaming recovery` | Added `RecoveryPolicy` & `RecoverySnapshot` (`src/audio/http.rs`), mid-stream disconnect detection (`HttpTransferReader`) with bounded exponential backoff & HTTP `Range` resume, transient `429`/`5xx`/timeout connection retries, idle `read_timeout` & cancellable backoff preventing indefinite blocking, `PlaybackController::enter_buffering`/`exit_buffering` wiring to live ring-buffer underruns, and recovery tests. |
-| **48** | NAS and network libraries | `feat: support network music libraries` | Added `NetworkFileSource` (`src/audio/network.rs`) and `src/library/network.rs` (`NetworkLibraryRoot`, `discover_network_library`, `index_network_library`, WebDAV `PROPFIND` XML traversal + Basic Auth, SMB/UNC `smb://` handling), remote FLAC header metadata indexing into SQLite, offline preservation of cached/local tracks, `play_network_flac` CLI/playback support, and `docs/NETWORK_LIBRARIES.md`. |
+| **48** | NAS and network libraries | `d46d630` `feat: support network music libraries` | Added `NetworkFileSource` (`src/audio/network.rs`) and `src/library/network.rs` (`NetworkLibraryRoot`, `discover_network_library`, `index_network_library`, WebDAV `PROPFIND` XML traversal + Basic Auth, SMB/UNC `smb://` handling), remote FLAC header metadata indexing into SQLite, offline preservation of cached/local tracks, `play_network_flac` CLI/playback support, and `docs/NETWORK_LIBRARIES.md`. |
+
+### Stage 7 — Reliability, Performance and Release
+
+| Phase | Title | Commit | Key Deliverables & Features |
+|---|---|---|---|
+| **49** | Unit testing | `test: expand audio engine test coverage` | Expanded unit test coverage across source handling (`source.rs`), file validation (`validation.rs`), metadata & artwork extraction (`metadata/mod.rs`, `metadata/artwork.rs`), queue history & reordering invariants (`queue.rs`), exhaustive 64-pair `PlaybackState` transition matrix & `PlaybackController` state/preference transitions (`audio/mod.rs`, `playback.rs`), and error variant coverage (`audio/mod.rs`, `error.rs`). |
 
 ---
 

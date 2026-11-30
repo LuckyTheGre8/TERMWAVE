@@ -708,4 +708,59 @@ mod tests {
         assert_eq!(queue.remaining_tracks(), &[PathBuf::from("c.flac")]);
         assert_eq!(queue.current_track(), Some(Path::new("b.flac")));
     }
+
+    #[test]
+    fn history_survives_inserts_removals_and_cross_cursor_reordering() {
+        let mut queue = TrackQueue::new([
+            PathBuf::from("a.flac"),
+            PathBuf::from("b.flac"),
+            PathBuf::from("c.flac"),
+            PathBuf::from("d.flac"),
+        ]);
+        assert_eq!(queue.advance_next().unwrap(), Path::new("b.flac"));
+        assert_eq!(queue.advance_next().unwrap(), Path::new("c.flac"));
+        assert_eq!(queue.back_indices(), vec![0, 1]);
+
+        // Inserting before the active and visited tracks shifts back_indices cleanly.
+        queue.insert(0, PathBuf::from("zero.flac"));
+        assert_eq!(queue.current_index(), Some(3));
+        assert_eq!(queue.current_track(), Some(Path::new("c.flac")));
+        assert_eq!(queue.back_indices(), vec![1, 2]);
+        assert_eq!(
+            queue.back_history(),
+            vec![PathBuf::from("a.flac"), PathBuf::from("b.flac")]
+        );
+
+        // Removing a visited track ("a.flac" at index 1) prunes its history entry and shifts higher ones.
+        assert_eq!(queue.remove(1), Some(PathBuf::from("a.flac")));
+        assert_eq!(queue.current_index(), Some(2));
+        assert_eq!(queue.back_indices(), vec![1]);
+        assert_eq!(queue.back_history(), vec![PathBuf::from("b.flac")]);
+
+        // Moving "b.flac" from before the active track (1) to after it (3) remaps both cursor and back_stack.
+        queue.move_track(1, 3).unwrap();
+        assert_eq!(queue.current_index(), Some(1));
+        assert_eq!(queue.current_track(), Some(Path::new("c.flac")));
+        assert_eq!(queue.back_indices(), vec![3]);
+        assert_eq!(queue.peek_previous(), Some(Path::new("b.flac")));
+        assert_eq!(queue.step_previous().unwrap(), Path::new("b.flac"));
+        assert_eq!(queue.current_index(), Some(3));
+    }
+
+    #[test]
+    fn bounded_history_and_same_index_jumps_preserve_invariants() {
+        let mut queue = TrackQueue::new([PathBuf::from("a.flac"), PathBuf::from("b.flac")]);
+
+        // Jumping to the already-active index does not push a duplicate back-history entry.
+        queue.set_current_index(0).unwrap();
+        assert!(queue.back_indices().is_empty());
+        assert_eq!(queue.played_indices(), vec![0, 0]);
+
+        for i in 0..(MAX_HISTORY_ENTRIES + 40) {
+            let next = (i + 1) % 2;
+            queue.set_current_index(next).unwrap();
+        }
+        assert_eq!(queue.back_indices().len(), MAX_HISTORY_ENTRIES);
+        assert_eq!(queue.played_indices().len(), MAX_HISTORY_ENTRIES);
+    }
 }

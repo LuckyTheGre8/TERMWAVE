@@ -87,5 +87,27 @@ mod tests {
 
         let cfg_err: TermwaveError = ConfigError::Invalid("bad value".into()).into();
         assert!(matches!(cfg_err, TermwaveError::Config(_)));
+
+        let tui_err: TermwaveError = TuiError::NotATerminal.into();
+        assert!(matches!(
+            tui_err,
+            TermwaveError::Tui(TuiError::NotATerminal)
+        ));
+        assert!(tui_err.to_string().contains("requires a TTY"));
+
+        let io_err: TermwaveError = std::io::Error::other("boom").into();
+        assert!(matches!(io_err, TermwaveError::Io(_)));
+        assert!(io_err.to_string().contains("boom"));
+
+        let net_err: TermwaveError = AudioError::NetworkUnavailable {
+            location: "smb://nas/music".into(),
+            reason: "host unreachable".into(),
+        }
+        .into();
+        assert!(matches!(
+            net_err,
+            TermwaveError::Audio(AudioError::NetworkUnavailable { .. })
+        ));
+        assert!(net_err.to_string().contains("smb://nas/music"));
     }
 }

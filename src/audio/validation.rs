@@ -341,4 +341,60 @@ mod tests {
             assert!(matches!(err, AudioError::PermissionDenied { .. }));
         }
     }
+
+    #[test]
+    fn audio_format_display_and_minimal_four_byte_flac_header() {
+        assert_eq!(AudioFormat::Flac.to_string(), "FLAC");
+
+        let dir = TempDirGuard::new("minimal_header");
+        let exact_magic = dir.write_file("header_only.flac", b"fLaC");
+        let validated =
+            validate_audio_file(&exact_magic).expect("4-byte fLaC marker should validate");
+        assert_eq!(
+            validated,
+            ValidatedAudioFile {
+                path: exact_magic,
+                format: AudioFormat::Flac,
+                size_bytes: 4,
+            }
+        );
+    }
+
+    #[test]
+    fn validate_audio_file_handles_dot_segments_and_mixed_case_extensions() {
+        let dir = TempDirGuard::new("dot_segments");
+        let nested = dir.path.join("sub");
+        fs::create_dir_all(&nested).expect("create nested dir");
+        let target = dir.write_file("Track02.fLaC", b"fLaC\x00\x00\x00\x22data");
+
+        let dotted_path = nested.join("..").join("Track02.fLaC");
+        let validated = validate_audio_file(&dotted_path).expect("dotted path should validate");
+        assert_eq!(validated.format, AudioFormat::Flac);
+        assert_eq!(validated.size_bytes, fs::metadata(&target).unwrap().len());
+    }
+
+    #[test]
+    fn map_io_error_covers_invalid_input_not_a_dir_and_generic_kinds() {
+        let path = Path::new("broken/track.flac");
+
+        let not_found = map_io_error(path, "open", std::io::Error::from(ErrorKind::NotFound));
+        assert!(matches!(not_found, AudioError::FileNotFound { .. }));
+
+        let invalid_input =
+            map_io_error(path, "open", std::io::Error::from(ErrorKind::InvalidInput));
+        assert!(matches!(invalid_input, AudioError::InvalidPath { .. }));
+        assert!(invalid_input.to_string().contains("cannot open path"));
+
+        let not_dir = map_io_error(
+            path,
+            "access",
+            std::io::Error::from(ErrorKind::NotADirectory),
+        );
+        assert!(matches!(not_dir, AudioError::InvalidPath { .. }));
+        assert!(not_dir.to_string().contains("cannot access path"));
+
+        let timed_out = map_io_error(path, "read", std::io::Error::from(ErrorKind::TimedOut));
+        assert!(matches!(timed_out, AudioError::InvalidPath { .. }));
+        assert!(timed_out.to_string().contains("failed to read file"));
+    }
 }

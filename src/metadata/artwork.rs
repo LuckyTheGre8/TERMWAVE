@@ -956,4 +956,49 @@ mod tests {
         assert_eq!(lines.len(), 5);
         assert!(lines[2].contains("No Artwork"));
     }
+
+    #[test]
+    fn formats_artwork_roles_dimensions_and_rejects_malformed_reader() {
+        assert_eq!(
+            ArtworkRole::from(PictureType::CoverFront),
+            ArtworkRole::CoverFront
+        );
+        assert_eq!(
+            ArtworkRole::from(PictureType::CoverBack),
+            ArtworkRole::CoverBack
+        );
+        assert_eq!(ArtworkRole::from(PictureType::Media), ArtworkRole::Media);
+        assert_eq!(
+            ArtworkRole::from(PictureType::LeadArtist),
+            ArtworkRole::Artist
+        );
+        assert_eq!(ArtworkRole::from(PictureType::Other), ArtworkRole::Other);
+
+        assert_eq!(ArtworkRole::CoverFront.to_string(), "Front Cover");
+        assert_eq!(ArtworkRole::CoverBack.to_string(), "Back Cover");
+        assert_eq!(ArtworkRole::Media.to_string(), "Media");
+        assert_eq!(ArtworkRole::Artist.to_string(), "Artist");
+        assert_eq!(ArtworkRole::Other.to_string(), "Other");
+
+        let dims = ArtworkDimensions {
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(dims.to_string(), "800x600");
+
+        let summary_no_dims = ArtworkSummary {
+            format: ArtworkFormat::Webp,
+            role: ArtworkRole::Other,
+            byte_len: 512,
+            dimensions: None,
+            description: None,
+            picture_count: 1,
+        };
+        assert_eq!(summary_no_dims.display_label(), "WebP (512 B)");
+
+        let mut bad_reader = Cursor::new(b"not an audio stream".to_vec());
+        let err = extract_artwork_from_reader(&mut bad_reader, ArtworkExtractOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, MetadataError::ReadFailed(_)));
+    }
 }

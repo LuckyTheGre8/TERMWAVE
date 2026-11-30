@@ -366,4 +366,200 @@ mod tests {
         ));
         state.transition_to(PlaybackState::Stopped).unwrap();
     }
+
+    #[test]
+    fn exhaustive_playback_state_transition_matrix() {
+        let all_states = [
+            (PlaybackState::Stopped, "Stopped"),
+            (PlaybackState::Loading, "Loading"),
+            (PlaybackState::Playing, "Playing"),
+            (PlaybackState::Paused, "Paused"),
+            (PlaybackState::Buffering, "Buffering"),
+            (PlaybackState::Seeking, "Seeking"),
+            (PlaybackState::Ended, "Ended"),
+            (PlaybackState::Error, "Error"),
+        ];
+
+        for (from, label) in all_states {
+            assert_eq!(from.to_string(), label);
+            for (to, _) in all_states {
+                let mut probe = from;
+                let allowed = matches!(
+                    (from, to),
+                    (PlaybackState::Stopped, PlaybackState::Loading)
+                        | (
+                            PlaybackState::Loading,
+                            PlaybackState::Playing
+                                | PlaybackState::Buffering
+                                | PlaybackState::Stopped
+                                | PlaybackState::Error
+                        )
+                        | (
+                            PlaybackState::Playing,
+                            PlaybackState::Paused
+                                | PlaybackState::Loading
+                                | PlaybackState::Seeking
+                                | PlaybackState::Buffering
+                                | PlaybackState::Stopped
+                                | PlaybackState::Ended
+                                | PlaybackState::Error
+                        )
+                        | (
+                            PlaybackState::Paused,
+                            PlaybackState::Playing
+                                | PlaybackState::Loading
+                                | PlaybackState::Seeking
+                                | PlaybackState::Stopped
+                                | PlaybackState::Error
+                        )
+                        | (
+                            PlaybackState::Buffering,
+                            PlaybackState::Playing
+                                | PlaybackState::Paused
+                                | PlaybackState::Stopped
+                                | PlaybackState::Error
+                        )
+                        | (
+                            PlaybackState::Seeking,
+                            PlaybackState::Playing
+                                | PlaybackState::Paused
+                                | PlaybackState::Buffering
+                                | PlaybackState::Stopped
+                                | PlaybackState::Error
+                        )
+                        | (
+                            PlaybackState::Ended | PlaybackState::Error,
+                            PlaybackState::Loading | PlaybackState::Stopped
+                        )
+                );
+
+                assert_eq!(from.can_transition_to(to), allowed, "{from} -> {to}");
+                let result = probe.transition_to(to);
+                if allowed {
+                    assert!(result.is_ok(), "{from} -> {to} should succeed");
+                    assert_eq!(probe, to);
+                } else {
+                    let err = result.unwrap_err();
+                    assert!(matches!(err, AudioError::InvalidState(_)));
+                    assert!(err.to_string().contains(&from.to_string()));
+                    assert!(err.to_string().contains(&to.to_string()));
+                    assert_eq!(probe, from);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn audio_error_display_covers_all_variants() {
+        let p = PathBuf::from("track.flac");
+        let cases = [
+            (
+                AudioError::InvalidPath {
+                    path: p.clone(),
+                    reason: "bad syntax".into(),
+                },
+                "invalid audio file path 'track.flac': bad syntax",
+            ),
+            (
+                AudioError::FileNotFound { path: p.clone() },
+                "audio file not found: 'track.flac'",
+            ),
+            (
+                AudioError::NotAFile { path: p.clone() },
+                "path is not a regular file: 'track.flac'",
+            ),
+            (
+                AudioError::PermissionDenied { path: p.clone() },
+                "permission denied accessing audio file: 'track.flac'",
+            ),
+            (
+                AudioError::EmptyFile { path: p.clone() },
+                "audio file is empty (0 bytes): 'track.flac'",
+            ),
+            (
+                AudioError::UnsupportedFormat {
+                    path: p,
+                    reason: "mp3".into(),
+                },
+                "unsupported audio format for 'track.flac': mp3",
+            ),
+            (
+                AudioError::UnsupportedConfiguration("rate".into()),
+                "unsupported audio configuration: rate",
+            ),
+            (
+                AudioError::DecodeError("crc".into()),
+                "audio decode error: crc",
+            ),
+            (
+                AudioError::InvalidState("stopped".into()),
+                "invalid playback state: stopped",
+            ),
+            (
+                AudioError::InvalidVolume("negative".into()),
+                "invalid audio volume: negative",
+            ),
+            (
+                AudioError::SeekUnsupported("live".into()),
+                "seeking unsupported: live",
+            ),
+            (AudioError::SeekError("oob".into()), "audio seek error: oob"),
+            (
+                AudioError::NoOutputDevice,
+                "no audio output device available",
+            ),
+            (
+                AudioError::DeviceLost("dac".into()),
+                "audio output device disconnected: dac",
+            ),
+            (
+                AudioError::Backend("wasapi".into()),
+                "audio output backend failure: wasapi",
+            ),
+            (
+                AudioError::InvalidUrl {
+                    url: "ftp://x".into(),
+                    reason: "scheme".into(),
+                },
+                "invalid audio stream URL 'ftp://x': scheme",
+            ),
+            (
+                AudioError::HttpError {
+                    url: "https://x/a.flac".into(),
+                    status: Some(404),
+                    reason: "not found".into(),
+                },
+                "HTTP audio source error for 'https://x/a.flac': not found",
+            ),
+            (
+                AudioError::NetworkTimeout {
+                    url: "https://x/a.flac".into(),
+                    reason: "timed out".into(),
+                },
+                "network timeout accessing 'https://x/a.flac': timed out",
+            ),
+            (
+                AudioError::TransferInterrupted {
+                    url: "https://x/a.flac".into(),
+                    reason: "reset".into(),
+                },
+                "audio transfer interrupted for 'https://x/a.flac': reset",
+            ),
+            (
+                AudioError::NetworkUnavailable {
+                    location: "smb://nas/music".into(),
+                    reason: "offline".into(),
+                },
+                "network location unavailable 'smb://nas/music': offline",
+            ),
+            (
+                AudioError::Io(std::io::Error::other("read fail")),
+                "audio I/O error: read fail",
+            ),
+        ];
+
+        for (err, expected) in cases {
+            assert_eq!(err.to_string(), expected);
+        }
+    }
 }
