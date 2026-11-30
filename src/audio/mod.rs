@@ -38,7 +38,7 @@ pub use equalizer::{
 };
 pub use http::{
     DEFAULT_HTTP_CONNECT_TIMEOUT, DEFAULT_HTTP_MAX_REDIRECTS, DEFAULT_HTTP_USER_AGENT,
-    HttpClientConfig, HttpStreamMetadata, HttpStreamSource, validate_http_url,
+    HttpClientConfig, HttpStreamMetadata, HttpStreamSource, RangeSupport, validate_http_url,
 };
 pub use output::{
     AudioDeviceDescriptor, AudioOutput, OutputBackend, OutputCapabilities, OutputDeviceInfo,

@@ -87,6 +87,15 @@ impl SeekBehavior {
     pub fn is_random_access(self) -> bool {
         matches!(self, Self::RandomAccess)
     }
+
+    /// Returns a concise human-readable seeking capability label.
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Self::RandomAccess => "Seekable",
+            Self::ForwardOnly => "Forward-Seekable",
+            Self::NonSeekable => "Non-Seekable",
+        }
+    }
 }
 
 /// Static and dynamic operational capabilities of an audio source.
@@ -204,6 +213,16 @@ impl SourceCapabilities {
     /// Returns `true` if forward seeking is supported.
     pub fn can_seek_forward(&self) -> bool {
         self.seek_behavior.can_seek_forward()
+    }
+
+    /// Returns a user-facing seeking capability indicator tailored to source origin.
+    pub fn seek_indicator(&self) -> &'static str {
+        match self.seek_behavior {
+            SeekBehavior::RandomAccess if self.is_local => "Seekable",
+            SeekBehavior::RandomAccess => "Seekable (Range)",
+            SeekBehavior::ForwardOnly => "Forward-Seekable",
+            SeekBehavior::NonSeekable => "Non-Seekable (Stream)",
+        }
     }
 }
 

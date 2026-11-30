@@ -115,6 +115,8 @@ pub struct NowPlayingInfo {
     pub progress_ratio: f64,
     /// Whether the active track supports seeking.
     pub seekable: bool,
+    /// User-facing seeking capability indicator (e.g. `"Seekable"`, `"Seekable (Range)"`, `"Non-Seekable (Stream)"`).
+    pub seek_status_label: String,
 }
 
 impl NowPlayingInfo {
@@ -262,6 +264,7 @@ impl NowPlayingInfo {
                 total_label,
                 progress_ratio,
                 seekable: track.stream.seekable,
+                seek_status_label: track.source.capabilities.seek_indicator().to_string(),
             }
         } else {
             Self {
@@ -293,6 +296,7 @@ impl NowPlayingInfo {
                 total_label,
                 progress_ratio,
                 seekable: false,
+                seek_status_label: "—".to_string(),
             }
         }
     }
@@ -451,6 +455,8 @@ mod tests {
         assert_eq!(np.position_label, "01:05 / 04:00");
         assert_eq!(np.volume_label, "Vol 85%");
         assert_eq!(np.queue_label.as_deref(), Some("[2/5]"));
+        assert!(np.seekable);
+        assert_eq!(np.seek_status_label, "Seekable");
 
         let stats = np.stats.as_ref().expect("active track should have stats");
         assert_eq!(stats.source_sample_rate, 96_000);

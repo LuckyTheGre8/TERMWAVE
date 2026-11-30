@@ -1354,3 +1354,137 @@ fn plays_remote_http_flac_stream_with_controller() {
 
     server.join().unwrap();
 }
+
+#[test]
+fn supports_range_seeking_during_remote_http_playback() {
+    use std::io::{ErrorKind, Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let flac_bytes = fs::read(fixture_path("sine_24bit_192000_stereo.flac")).expect("read fixture");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind range mock HTTP port");
+    listener
+        .set_nonblocking(true)
+        .expect("set listener nonblocking");
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+
+    let server = thread::spawn(move || {
+        while !stop_flag.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut req_buf = [0_u8; 4096];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                    let range_line = req_str.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("range") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    });
+                    let total = flac_bytes.len();
+                    if let Some(spec) =
+                        range_line.and_then(|v| v.strip_prefix("bytes=").map(str::to_owned))
+                    {
+                        let (start_s, end_s) = spec.split_once('-').unwrap_or((&spec, ""));
+                        let start = start_s.trim().parse::<usize>().unwrap_or(0);
+                        let end = if end_s.trim().is_empty() {
+                            total.saturating_sub(1)
+                        } else {
+                            end_s
+                                .trim()
+                                .parse::<usize>()
+                                .unwrap_or(total - 1)
+                                .min(total - 1)
+                        };
+                        let slice = &flac_bytes[start..=end];
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nContent-Type: audio/flac\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(slice);
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nContent-Type: audio/flac\r\nicy-name: Range Stream\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(&flac_bytes);
+                    }
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let cfg = HttpClientConfig::default().with_buffer_config(StreamBufferConfig {
+        capacity_bytes: MIN_STREAM_BUFFER_BYTES,
+        prebuffer_bytes: 1024,
+        read_chunk_size: 1024,
+        underrun_timeout_ms: 3_000,
+    });
+    let controller = PlaybackController::new();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (started_tx, started_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let notified = Arc::new(AtomicBool::new(false));
+    let loaded_info = Arc::new(Mutex::new(None));
+
+    let w_ctrl = controller.clone();
+    let w_shut = Arc::clone(&shutdown);
+    let w_notified = Arc::clone(&notified);
+    let w_loaded = Arc::clone(&loaded_info);
+    let url = format!("http://{addr}/range.flac");
+
+    let handle = thread::spawn(move || {
+        play_http_flac_with_controller(&url, cfg, w_ctrl, w_shut, |event| match event {
+            PlaybackEvent::TrackLoaded(info) => {
+                *w_loaded.lock().unwrap() = Some(info);
+            }
+            PlaybackEvent::StateChanged(PlaybackState::Playing) => {
+                if !w_notified.swap(true, Ordering::AcqRel) {
+                    let _ = started_tx.try_send(());
+                }
+            }
+            PlaybackEvent::StateChanged(_) => {}
+        })
+    });
+
+    if started_rx.recv_timeout(Duration::from_secs(3)).is_ok() {
+        assert!(controller.snapshot().is_seekable);
+        let _ = controller.seek(Duration::from_millis(45));
+    }
+
+    match handle.join().unwrap() {
+        Ok(summary) => {
+            assert!(matches!(
+                summary.final_state,
+                PlaybackState::Ended | PlaybackState::Stopped
+            ));
+            let info = loaded_info
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("TrackLoaded must be emitted");
+            assert!(info.source.is_seekable());
+            assert_eq!(
+                info.source.capabilities.seek_indicator(),
+                "Seekable (Range)"
+            );
+        }
+        Err(AudioError::NoOutputDevice) => {}
+        Err(other) => panic!("unexpected range HTTP playback error: {other}"),
+    }
+
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
+}

@@ -943,9 +943,14 @@ fn render_playback_bar(frame: &mut Frame, area: Rect, state: &TuiState) {
         ))
     } else {
         let shuffle_label = if state.shuffle_enabled { "On" } else { "Off" };
+        let seek_badge = if np.has_track {
+            format!("  |  {}", np.seek_status_label)
+        } else {
+            String::new()
+        };
         Line::from(Span::styled(
             format!(
-                "{}  |  {}  |  {}  |  Shuffle: {shuffle_label}  |  Repeat: {}  |  {}",
+                "{}  |  {}  |  {}  |  Shuffle: {shuffle_label}  |  Repeat: {}  |  {}{seek_badge}",
                 np.volume_label,
                 np.replay_gain_label,
                 np.equalizer_label,

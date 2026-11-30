@@ -18,7 +18,7 @@ pub use audio::{
     EQ_BAND_LABELS, EqualizerConfig, EqualizerPreset, EqualizerProcessor, HttpClientConfig,
     HttpStreamMetadata, HttpStreamSource, LocalFileSource, MAX_BAND_COUNT, MAX_FFT_SIZE,
     MIN_BAND_COUNT, MIN_FFT_SIZE, MemoryAudioSource, MetadataAvailability, NonSeekableSource,
-    OutputBackend, OutputCapabilities, OutputMode, ReplayGainConfig, ReplayGainMode,
+    OutputBackend, OutputCapabilities, OutputMode, RangeSupport, ReplayGainConfig, ReplayGainMode,
     ReplayGainResult, SeekBehavior, SourceCapabilities, SourceDescriptor, SourceKind,
     SourceLifecycleState, SpectrumAnalyzer, StreamBuffer, StreamBufferConfig, StreamBufferConsumer,
     StreamBufferProducer, VisualizerConfig, VisualizerStyle, available_output_backends,

@@ -1,8 +1,8 @@
 # Termwave Development Log & Feature Inventory
 
 **Last Updated:** 2026-12-01  
-**Current Roadmap Position:** Phase 45 / 57 (Stage 6: Streaming Infrastructure In Progress)  
-**Latest Commit:** Phase 45 (`feat: support remote FLAC playback`)
+**Current Roadmap Position:** Phase 46 / 57 (Stage 6: Streaming Infrastructure In Progress)  
+**Latest Commit:** Phase 46 (`feat: support remote audio seeking`)
 
 ---
 
@@ -20,7 +20,7 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 ### Verification Baseline
 - `cargo fmt --check`: Passing
 - `cargo clippy --all-targets -- -D warnings`: 0 warnings
-- `cargo test`: **213 tests passing** (170 unit tests, 16 `flac_decoding` integration tests, 27 `playback_pipeline` integration tests)
+- `cargo test`: **217 tests passing** (173 unit tests, 16 `flac_decoding` integration tests, 28 `playback_pipeline` integration tests)
 - `cargo doc --no-deps`: Clean
 - `cargo build` & `cargo build --release`: Clean
 
@@ -96,7 +96,8 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 | **42** | Generalize audio source architecture | `10076c8` `refactor: decouple playback from local files` | Added `src/audio/source.rs` (`AudioSource` trait, `SourceKind`, `SeekBehavior`, `SourceCapabilities`, `SourceLifecycleState`, `SourceDescriptor`, `LocalFileSource`, `MemoryAudioSource`, `NonSeekableSource`, `BoxedAudioSourceMediaBridge`), decoupled `FlacDecoder::from_audio_source` and `PreloadedTrack::from_local_source`, integrated into `play_single_queue_track` & `queue_gapless_next`, and verified seekable/non-seekable stream compliance. |
 | **43** | Streaming buffer architecture | `e422e08` `feat: add streaming buffer architecture` | Added `src/audio/buffer.rs` (`StreamBuffer`, `StreamBufferProducer`, `StreamBufferConsumer`, `StreamBufferConfig`, `BufferStatus`, `BufferedStreamSource`), bounded ring buffering with backpressure, partial-read & `Interrupted` handling, prebuffer thresholds, underrun tracking/timeouts, background producer thread isolation, and `PlaybackConfig::stream_buffer` TOML persistence. |
 | **44** | HTTP source | `938cfbf` `feat: add HTTP audio sources` | Integrated `reqwest` (`blocking` + `rustls` TLS) and added `src/audio/http.rs` (`HttpStreamSource`, `HttpClientConfig`, `HttpStreamMetadata`, `validate_http_url`) supporting HTTP/HTTPS streams, response status & timeout error mapping (`AudioError::InvalidUrl`/`HttpError`/`NetworkTimeout`/`TransferInterrupted`), interrupted transfer detection, and local mock HTTP server tests. |
-| **45** | Remote FLAC decoding | `feat: support remote FLAC playback` | Connected `HttpStreamSource` to `FlacDecoder` & `PlaybackController` (`play_http_flac`, `play_http_flac_with_controller`, `HttpStreamSource::into_decoder_and_metadata`), added Symphonia stream-header `TrackMetadata` extraction & `MetadataAvailability` validation, enabled progressive decoding before complete download, routed HTTP/HTTPS URLs in `termwave play`, and tested with >1 MiB remote FLAC streams. |
+| **45** | Remote FLAC decoding | `78ecfdf` `feat: support remote FLAC playback` | Connected `HttpStreamSource` to `FlacDecoder` & `PlaybackController` (`play_http_flac`, `play_http_flac_with_controller`, `HttpStreamSource::into_decoder_and_metadata`), added Symphonia stream-header `TrackMetadata` extraction & `MetadataAvailability` validation, enabled progressive decoding before complete download, routed HTTP/HTTPS URLs in `termwave play`, and tested with >1 MiB remote FLAC streams. |
+| **46** | HTTP seeking | `feat: support remote audio seeking` | Implemented HTTP `Range` support detection (`RangeSupport`, `Accept-Ranges: bytes`, `probe_range_support`), `206 Partial Content` range-based `Seek` on `HttpStreamSource` (including `Content-Range` verification & ignored-`Range` `200 OK` rejection), non-range stream fallback, and explicit seeking capability indicators (`SourceCapabilities::seek_indicator`, `NowPlayingInfo::seek_status_label`, CLI & TUI footer). |
 
 ---
 

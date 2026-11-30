@@ -519,12 +519,13 @@ fn print_track_info(info: &PlaybackTrackInfo, track_index: Option<usize>, track_
         );
     }
     println!(
-        "Source:  {} | {} Hz | {} | {} | {}{bitrate_part}",
+        "Source:  {} | {} Hz | {} | {} | {}{bitrate_part} | {}",
         info.stream.codec,
         info.stream.sample_rate,
         bit_depth,
         info.stream.channel_configuration(),
-        duration
+        duration,
+        info.source.capabilities.seek_indicator()
     );
     println!(
         "Decoded: {} | {} Hz | {}",
