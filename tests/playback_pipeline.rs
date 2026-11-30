@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 
 use termwave::audio::{
     AudioError, HttpClientConfig, LocalFileSource, MIN_STREAM_BUFFER_BYTES, PlaybackController,
-    PlaybackEvent, PlaybackState, PreloadedTrack, SourceKind, StreamBufferConfig,
+    PlaybackEvent, PlaybackState, PreloadedTrack, RecoveryPolicy, SourceKind, StreamBufferConfig,
     play_http_flac_with_controller, play_local_flac, play_local_flac_with_controller,
-    play_local_playlist, play_local_playlist_with_controller,
+    play_local_playlist, play_local_playlist_with_controller, play_network_flac_with_controller,
 };
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -1486,5 +1486,477 @@ fn supports_range_seeking_during_remote_http_playback() {
     }
 
     stop.store(true, Ordering::Release);
+    server.join().unwrap();
+}
+
+#[test]
+fn plays_all_supported_flac_configurations_to_completion() {
+    let cases = [
+        (
+            "sine_24bit_48000_stereo.flac",
+            48_000_u32,
+            Some(24_u32),
+            2_u16,
+        ),
+        (
+            "sine_24bit_192000_stereo.flac",
+            192_000_u32,
+            Some(24_u32),
+            2_u16,
+        ),
+    ];
+
+    for (name, expected_rate, expected_bits, expected_channels) in cases {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut states = Vec::new();
+        let mut loaded = None;
+
+        match play_local_flac(fixture_path(name), shutdown, |event| match event {
+            PlaybackEvent::StateChanged(s) => states.push(s),
+            PlaybackEvent::TrackLoaded(info) => loaded = Some(info),
+        }) {
+            Ok(summary) => {
+                assert_eq!(summary.final_state, PlaybackState::Ended, "{name}");
+                assert_eq!(summary.stream.sample_rate, expected_rate, "{name}");
+                assert_eq!(summary.stream.bits_per_sample, expected_bits, "{name}");
+                assert_eq!(summary.stream.channels, expected_channels, "{name}");
+                assert!(loaded.is_some(), "{name}");
+                assert_eq!(
+                    states,
+                    vec![
+                        PlaybackState::Loading,
+                        PlaybackState::Playing,
+                        PlaybackState::Ended,
+                    ],
+                    "{name}"
+                );
+            }
+            Err(AudioError::NoOutputDevice) => return,
+            Err(other) => panic!("unexpected error playing {name}: {other}"),
+        }
+    }
+}
+
+#[test]
+fn rejects_unsupported_extensions_and_non_flac_magic_files() {
+    let temp_dir = std::env::temp_dir().join("termwave_phase50_invalid_files");
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+    let mp3_path = temp_dir.join("song.mp3");
+    let no_ext_path = temp_dir.join("RAW_AUDIO");
+    let fake_flac_path = temp_dir.join("spoofed.flac");
+
+    fs::write(&mp3_path, b"ID3\x03\x00fake mp3 bytes").unwrap();
+    fs::write(&no_ext_path, b"fLaC\x00\x00\x00\x22payload").unwrap();
+    fs::write(&fake_flac_path, b"RIFF\x00\x00\x00\x00WAVEfmt ").unwrap();
+
+    for bad_path in [&mp3_path, &no_ext_path, &fake_flac_path] {
+        let controller = PlaybackController::new();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let err = play_local_flac_with_controller(bad_path, controller.clone(), shutdown, |_| {})
+            .unwrap_err();
+        assert!(
+            matches!(err, AudioError::UnsupportedFormat { .. }),
+            "expected UnsupportedFormat for {}, got {err:?}",
+            bad_path.display()
+        );
+        assert_eq!(controller.state(), PlaybackState::Error);
+        assert!(controller.last_error().is_some());
+    }
+
+    // Playlist containing a valid track followed by an invalid file surfaces the error cleanly
+    let valid = fixture_path("sine_16bit_44100_stereo.flac");
+    let controller = PlaybackController::new();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let playlist_res = play_local_playlist_with_controller(
+        &[valid, fake_flac_path],
+        controller.clone(),
+        shutdown,
+        |_| {},
+    );
+    match playlist_res {
+        Err(AudioError::UnsupportedFormat { .. }) => {
+            assert_eq!(controller.state(), PlaybackState::Error);
+        }
+        Err(AudioError::NoOutputDevice) => {}
+        other => panic!("expected UnsupportedFormat or NoOutputDevice, got {other:?}"),
+    }
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn indexes_local_directory_and_navigates_queue_via_jump_and_mutations() {
+    let temp_dir = std::env::temp_dir().join("termwave_phase50_library_nav");
+    let _ = fs::remove_dir_all(&temp_dir);
+    let sub_dir = temp_dir.join("Disc1");
+    fs::create_dir_all(&sub_dir).expect("create library dir");
+
+    let track_a = temp_dir.join("01_first.flac");
+    let track_b = sub_dir.join("02_second.flac");
+    let track_c = sub_dir.join("03_third.flac");
+    fs::copy(fixture_path("sine_16bit_44100_stereo.flac"), &track_a).unwrap();
+    fs::copy(fixture_path("sine_24bit_48000_stereo.flac"), &track_b).unwrap();
+    fs::copy(fixture_path("sine_24bit_96000_mono.flac"), &track_c).unwrap();
+
+    let mut db = termwave::LibraryDatabase::open_in_memory().expect("open in-memory db");
+    let summary = termwave::index_directory(
+        &mut db,
+        &temp_dir,
+        &termwave::ScanOptions::default(),
+        &termwave::IndexOptions::default(),
+    )
+    .expect("index temp directory");
+    assert_eq!(summary.added_tracks, 3);
+
+    let mut queue_paths: Vec<PathBuf> = db
+        .list_tracks()
+        .expect("list indexed tracks")
+        .into_iter()
+        .map(|t| PathBuf::from(t.source_path))
+        .collect();
+    queue_paths.sort();
+    assert_eq!(queue_paths.len(), 3);
+
+    let controller = PlaybackController::new();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (playing_tx, playing_rx) = std::sync::mpsc::sync_channel::<()>(8);
+
+    let ctrl_worker = controller.clone();
+    let shut_worker = Arc::clone(&shutdown);
+    let tracks_clone = queue_paths.clone();
+    let handle = thread::spawn(move || {
+        play_local_playlist_with_controller(&tracks_clone, ctrl_worker, shut_worker, |event| {
+            if let PlaybackEvent::StateChanged(PlaybackState::Playing) = event {
+                let _ = playing_tx.try_send(());
+            }
+        })
+    });
+
+    if playing_rx.recv_timeout(Duration::from_secs(3)).is_ok() {
+        // Reorder inactive track and enqueue a duplicate before jumping directly to index 2
+        let _ = controller.enqueue(&track_a);
+        assert_eq!(controller.track_count(), 4);
+        assert_eq!(controller.remove_from_queue(3).unwrap(), track_a);
+
+        // Jump straight to track 2 (third file), then step back via visited history to track 0
+        controller.jump_to_queue_index(2).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while controller.current_track_index() != Some(2) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(controller.current_track_index(), Some(2));
+        let _ = playing_rx.recv_timeout(Duration::from_secs(2));
+
+        assert_eq!(controller.previous_track().unwrap(), queue_paths[0]);
+        shutdown.store(true, Ordering::Release);
+    }
+
+    match handle.join().unwrap() {
+        Ok(summary) => {
+            assert!(matches!(
+                summary.final_state,
+                PlaybackState::Stopped | PlaybackState::Ended
+            ));
+            assert!(controller.played_history().len() >= 2);
+        }
+        Err(AudioError::NoOutputDevice) => {}
+        Err(other) => panic!("unexpected navigation playback error: {other}"),
+    }
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn recovers_and_completes_remote_http_playback_across_mid_stream_disconnect() {
+    use std::io::{ErrorKind, Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    let flac_bytes = fs::read(fixture_path("sine_16bit_44100_stereo.flac")).expect("read fixture");
+    let total = flac_bytes.len();
+    let split = total / 2;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind recovery mock HTTP port");
+    listener
+        .set_nonblocking(true)
+        .expect("set listener nonblocking");
+    let addr = listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let full_gets = Arc::new(AtomicUsize::new(0));
+
+    let server = thread::spawn(move || {
+        while !stop_flag.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let mut req_buf = [0_u8; 4096];
+                    let n = stream.read(&mut req_buf).unwrap_or(0);
+                    if n == 0 {
+                        continue;
+                    }
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                    let range_line = req_str.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("range") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    });
+
+                    if let Some(spec) =
+                        range_line.and_then(|v| v.strip_prefix("bytes=").map(str::to_owned))
+                    {
+                        let (start_s, end_s) = spec.split_once('-').unwrap_or((&spec, ""));
+                        let start = start_s.trim().parse::<usize>().unwrap_or(0);
+                        let end = if end_s.trim().is_empty() {
+                            total.saturating_sub(1)
+                        } else {
+                            end_s
+                                .trim()
+                                .parse::<usize>()
+                                .unwrap_or(total - 1)
+                                .min(total - 1)
+                        };
+                        let slice = &flac_bytes[start..=end];
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nContent-Type: audio/flac\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(slice);
+                    } else if full_gets.fetch_add(1, Ordering::AcqRel) == 0 {
+                        // Drop TCP connection intentionally halfway through first full GET.
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nContent-Type: audio/flac\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(&flac_bytes[..split]);
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nContent-Type: audio/flac\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(&flac_bytes);
+                    }
+                    let _ = stream.flush();
+                }
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let mut cfg = HttpClientConfig::default().with_buffer_config(StreamBufferConfig {
+        capacity_bytes: MIN_STREAM_BUFFER_BYTES,
+        prebuffer_bytes: 1024,
+        read_chunk_size: 1024,
+        underrun_timeout_ms: 4_000,
+    });
+    cfg.recovery = RecoveryPolicy {
+        max_retries: 4,
+        initial_backoff: Duration::from_millis(20),
+        max_backoff: Duration::from_millis(80),
+        max_recovery_duration: Duration::from_secs(4),
+    };
+
+    let controller = PlaybackController::new();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let url = format!("http://{addr}/recover.flac");
+
+    match play_http_flac_with_controller(&url, cfg, controller, shutdown, |_| {}) {
+        Ok(summary) => {
+            assert_eq!(summary.final_state, PlaybackState::Ended);
+            assert_eq!(summary.stream.sample_rate, 44_100);
+        }
+        Err(AudioError::NoOutputDevice) => {}
+        Err(other) => panic!("unexpected recovery playback error: {other}"),
+    }
+
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
+}
+
+#[test]
+fn plays_network_flac_via_webdav_and_preserves_local_playback_on_failure() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    let flac_bytes = fs::read(fixture_path("sine_16bit_44100_stereo.flac")).expect("read fixture");
+    let total_len = flac_bytes.len();
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind WebDAV mock port");
+    let addr = listener.local_addr().unwrap();
+
+    let server = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req_buf = [0_u8; 2048];
+            let n = stream.read(&mut req_buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            assert!(
+                req.lines().any(|line| line
+                    .to_ascii_lowercase()
+                    .starts_with("authorization: basic ")),
+                "expected Basic Auth header on WebDAV playback request"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {total_len}\r\nContent-Type: audio/flac\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.write_all(&flac_bytes);
+            let _ = stream.flush();
+        }
+    });
+
+    // Unreachable network share fails explicitly with NetworkUnavailable without disrupting local playback.
+    let bad_ctrl = PlaybackController::new();
+    let err = play_network_flac_with_controller(
+        "smb://127.0.0.1/unreachable_nas_share_xyz/song.flac",
+        HttpClientConfig::default(),
+        bad_ctrl.clone(),
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(matches!(err, AudioError::NetworkUnavailable { .. }));
+    assert_eq!(bad_ctrl.state(), PlaybackState::Error);
+
+    // Local playback continues operating cleanly after network failure.
+    match play_local_flac(
+        fixture_path("sine_16bit_44100_stereo.flac"),
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    ) {
+        Ok(local_summary) => assert_eq!(local_summary.final_state, PlaybackState::Ended),
+        Err(AudioError::NoOutputDevice) => {}
+        Err(other) => panic!("local playback should stay unaffected: {other}"),
+    }
+
+    // Authenticated WebDAV stream plays through play_network_flac_with_controller.
+    let webdav_url = format!("webdav://{addr}/library/track.flac");
+    let cfg = HttpClientConfig::default()
+        .with_basic_auth("nas_user", Some("nas_pass".to_string()))
+        .with_buffer_config(StreamBufferConfig {
+            capacity_bytes: MIN_STREAM_BUFFER_BYTES,
+            prebuffer_bytes: 1024,
+            read_chunk_size: 1024,
+            underrun_timeout_ms: 3_000,
+        });
+    let net_ctrl = PlaybackController::new();
+    let mut loaded_source = None;
+
+    match play_network_flac_with_controller(
+        &webdav_url,
+        cfg,
+        net_ctrl,
+        Arc::new(AtomicBool::new(false)),
+        |event| {
+            if let PlaybackEvent::TrackLoaded(info) = event {
+                loaded_source = Some(info.source);
+            }
+        },
+    ) {
+        Ok(summary) => {
+            assert_eq!(summary.final_state, PlaybackState::Ended);
+            let source = loaded_source.expect("TrackLoaded must fire for WebDAV source");
+            assert_eq!(source.kind, SourceKind::NetworkFile);
+            assert!(!source.is_local());
+        }
+        Err(AudioError::NoOutputDevice) => {}
+        Err(other) => panic!("unexpected WebDAV network playback error: {other}"),
+    }
+
+    server.join().unwrap();
+}
+
+#[test]
+fn aborts_stalled_remote_http_stream_promptly_on_shutdown() {
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+
+    // Pre-set shutdown aborts before opening local or output hardware.
+    let pre_shutdown = Arc::new(AtomicBool::new(true));
+    let pre_summary = play_local_flac(
+        fixture_path("sine_16bit_44100_stereo.flac"),
+        pre_shutdown,
+        |_| {},
+    )
+    .expect("pre-shutdown local call should stop cleanly without hardware error");
+    assert_eq!(pre_summary.final_state, PlaybackState::Stopped);
+
+    let partial_flac =
+        fs::read(fixture_path("sine_24bit_192000_stereo.flac")).expect("read fixture");
+    let total_declared = partial_flac.len();
+    let initial_send = (total_declared / 2).max(16_384).min(total_declared);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalled mock HTTP port");
+    let addr = listener.local_addr().unwrap();
+    let release_server = Arc::new(AtomicBool::new(false));
+    let release_flag = Arc::clone(&release_server);
+
+    let server = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req_buf = [0_u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {total_declared}\r\nContent-Type: audio/flac\r\n\r\n"
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&partial_flac[..initial_send]);
+            let _ = stream.flush();
+
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while !release_flag.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+    });
+
+    let cfg = HttpClientConfig::default()
+        .with_read_timeout(Some(Duration::from_secs(2)))
+        .with_buffer_config(StreamBufferConfig {
+            capacity_bytes: MIN_STREAM_BUFFER_BYTES,
+            prebuffer_bytes: 1024,
+            read_chunk_size: 1024,
+            underrun_timeout_ms: 4_000,
+        });
+    let controller = PlaybackController::new();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let url = format!("http://{addr}/stalled.flac");
+    let (playing_tx, playing_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+    let w_ctrl = controller.clone();
+    let w_shut = Arc::clone(&shutdown);
+    let started = Instant::now();
+    let handle = thread::spawn(move || {
+        play_http_flac_with_controller(&url, cfg, w_ctrl, w_shut, |event| {
+            if let PlaybackEvent::StateChanged(PlaybackState::Playing) = event {
+                let _ = playing_tx.try_send(());
+            }
+        })
+    });
+
+    let _ = playing_rx.recv_timeout(Duration::from_secs(2));
+    let shutdown_issued = Instant::now();
+    shutdown.store(true, Ordering::Release);
+
+    let result = handle.join().unwrap();
+    let shutdown_latency = shutdown_issued.elapsed();
+    let total_elapsed = started.elapsed();
+    assert!(
+        shutdown_latency < Duration::from_secs(2),
+        "shutdown should abort stalled stream promptly (latency {shutdown_latency:?}, total {total_elapsed:?})"
+    );
+    match result {
+        Ok(summary) => assert_eq!(summary.final_state, PlaybackState::Stopped),
+        Err(AudioError::NoOutputDevice) => {}
+        Err(other) => panic!("unexpected shutdown error on stalled HTTP stream: {other}"),
+    }
+
+    release_server.store(true, Ordering::Release);
     server.join().unwrap();
 }
