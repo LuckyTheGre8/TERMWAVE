@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::audio::{EqualizerConfig, ReplayGainConfig, VisualizerConfig};
+use crate::audio::{
+    EqualizerConfig, OutputBackend, OutputMode, ReplayGainConfig, VisualizerConfig,
+};
 
 /// Errors produced when loading, validating, or persisting configuration.
 #[derive(Debug, Error)]
@@ -376,6 +378,10 @@ pub struct PlaybackConfig {
     pub seek_step_secs: u64,
     /// Preferred audio output device name (`None` = system default).
     pub output_device: Option<String>,
+    /// Preferred audio output backend (`Auto` by default).
+    pub output_backend: OutputBackend,
+    /// Preferred audio output mode (`Shared` by default).
+    pub output_mode: OutputMode,
     /// ReplayGain normalization preferences (`Off` by default).
     pub replay_gain: ReplayGainConfig,
     /// 10-band equalizer configuration (disabled and flat by default).
@@ -390,6 +396,8 @@ impl Default for PlaybackConfig {
             default_volume_percent: 100,
             seek_step_secs: 5,
             output_device: None,
+            output_backend: OutputBackend::Auto,
+            output_mode: OutputMode::Shared,
             replay_gain: ReplayGainConfig::default(),
             equalizer: EqualizerConfig::default(),
             visualizer: VisualizerConfig::default(),

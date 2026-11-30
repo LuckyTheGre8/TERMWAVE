@@ -28,8 +28,9 @@ pub use equalizer::{
     EqualizerProcessor, MAX_EQ_GAIN_DB, MIN_EQ_GAIN_DB, validate_band_gain_db,
 };
 pub use output::{
-    AudioDeviceDescriptor, AudioOutput, OutputDeviceInfo, detect_default_output_device,
-    enumerate_output_devices, is_output_device_available,
+    AudioDeviceDescriptor, AudioOutput, OutputBackend, OutputCapabilities, OutputDeviceInfo,
+    OutputMode, available_output_backends, detect_default_output_device, enumerate_output_devices,
+    is_output_device_available, query_device_capabilities,
 };
 pub use playback::{
     PlaybackController, PlaybackEvent, PlaybackSnapshot, PlaybackSummary, PlaybackTrackInfo,

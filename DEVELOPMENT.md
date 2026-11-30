@@ -1,8 +1,8 @@
 # Termwave Development Log & Feature Inventory
 
 **Last Updated:** 2026-11-30  
-**Current Roadmap Position:** Phase 39 / 57 (Stage 5 — Advanced Audio Features)  
-**Latest Commit:** Phase 39 (`feat: support output device selection`)
+**Current Roadmap Position:** Phase 40 / 57 (Stage 5 — Advanced Audio Features)  
+**Latest Commit:** Phase 40 (`feat: add platform-specific exclusive output support`)
 
 ---
 
@@ -84,7 +84,8 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 | **36** | ReplayGain | `dfc3f08` `feat: add ReplayGain support` | Added `ReplayGainMetadata` tag parsing (`src/metadata/mod.rs`), `src/audio/replay_gain.rs` (`ReplayGainMode::Off`/`Track`/`Album`, preamp, peak clipping prevention), lock-free `AtomicU32` gain in `ChannelAudioSource`, `PlaybackConfig` persistence, and `RG:` status in `NowPlayingInfo`. |
 | **37** | Equalizer | `b0a5769` `feat: add configurable equalizer` | Added 10-band ISO graphic equalizer (`src/audio/equalizer.rs`, `EqualizerConfig`, `EqualizerPreset`, `EqualizerProcessor` with RBJ peaking biquads, disabled/flat by default), real-time lock-free revision updates in `ChannelAudioSource`, `PlaybackConfig` persistence, and `EQ:` status in `NowPlayingInfo`. |
 | **38** | Audio visualizer | `feat: add real-time spectrum visualizer` | Added `src/audio/visualizer.rs` (lock-free `AudioSampleTap` ring buffer, off-callback radix-2 FFT `SpectrumAnalyzer`, `VisualizerConfig` / `VisualizerStyle`), TUI `update_visualizer` throttling, `Home` spectrum bar rendering, and `PlaybackConfig` persistence. |
-| **39** | Audio device selection | `feat: support output device selection` | Added `enumerate_output_devices`, `AudioDeviceDescriptor`, `AudioOutput::open_device` / `open_device_with_error_sink`, and `is_device_still_available` (`src/audio/output.rs`); `PlaybackController` device preference & disconnection checks (`src/audio/playback.rs`), `PlaybackConfig::output_device` persistence, and `termwave devices` / `play --device` CLI support. |
+| **39** | Audio device selection | `181c429` `feat: support output device selection` | Added `enumerate_output_devices`, `AudioDeviceDescriptor`, `AudioOutput::open_device` / `open_device_with_error_sink`, and `is_device_still_available` (`src/audio/output.rs`); `PlaybackController` device preference & disconnection checks (`src/audio/playback.rs`), `PlaybackConfig::output_device` persistence, and `termwave devices` / `play --device` CLI support. |
+| **40** | Exclusive output investigation | `feat: add platform-specific exclusive output support` | Added `OutputBackend`, `OutputMode` (`Shared` fallback), `OutputCapabilities` probing (`query_device_capabilities`, `available_output_backends`), `AudioOutput::open_configured`, resampling detection, `PlaybackConfig` persistence, and `docs/EXCLUSIVE_OUTPUT.md`. |
 
 ---
 

@@ -361,6 +361,9 @@ pub fn execute_with_shutdown(cli: Cli, shutdown: Arc<AtomicBool>) -> anyhow::Res
             Ok(())
         }
         Some(Commands::Devices) => {
+            let backends = crate::audio::available_output_backends();
+            let backend_list: Vec<String> = backends.iter().map(ToString::to_string).collect();
+            println!("Available output backends: {}", backend_list.join(", "));
             let devices = crate::audio::enumerate_output_devices()?;
             if devices.is_empty() {
                 println!("No audio output devices found.");
@@ -375,6 +378,29 @@ pub fn execute_with_shutdown(cli: Cli, shutdown: Arc<AtomicBool>) -> anyhow::Res
                         .unwrap_or_default();
                     println!("  - {}{driver_badge}{default_badge}", dev.name);
                 }
+            }
+            if let Ok(caps) =
+                crate::audio::query_device_capabilities(None, crate::audio::OutputBackend::Auto)
+            {
+                let rates: Vec<String> = caps
+                    .supported_sample_rates_hz
+                    .iter()
+                    .map(|(min, max)| {
+                        if min == max {
+                            format!("{min} Hz")
+                        } else {
+                            format!("{min}..={max} Hz")
+                        }
+                    })
+                    .collect();
+                println!(
+                    "Default device capabilities ({}): rates [{}], channels {:?}, formats [{}], hardware exclusive verified: {}",
+                    caps.backend,
+                    rates.join(", "),
+                    caps.supported_channels,
+                    caps.supported_formats.join(", "),
+                    caps.hardware_exclusive_verified
+                );
             }
             Ok(())
         }
@@ -487,13 +513,23 @@ fn print_track_info(info: &PlaybackTrackInfo, track_index: Option<usize>, track_
         info.stream.sample_rate,
         info.stream.channel_configuration(),
     );
+    let resample_note = if info.output.is_resampling(info.stream.sample_rate) {
+        " | resampled"
+    } else {
+        ""
+    };
     println!(
-        "Output:  {} | {} Hz | {} | {}",
+        "Output:  {} | {} Hz | {} | {} | {} ({}){resample_note}",
         info.output.name,
         info.output.sample_rate,
         crate::audio::format_channel_configuration(info.output.channels, None),
-        info.output.sample_format
+        info.output.sample_format,
+        info.output.backend,
+        info.output.mode,
     );
+    if let Some(reason) = &info.output.fallback_reason {
+        println!("Note:    {reason}");
+    }
     if let Some(artwork) = &info.metadata.artwork {
         println!("Artwork: {}", artwork.display_label());
     }

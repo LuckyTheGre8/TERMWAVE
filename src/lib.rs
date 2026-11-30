@@ -15,9 +15,11 @@ pub mod tui;
 pub use audio::{
     AudioDeviceDescriptor, AudioSampleTap, DEFAULT_BAND_COUNT, DEFAULT_FFT_SIZE, DEFAULT_SMOOTHING,
     EQ_BAND_COUNT, EQ_BAND_FREQUENCIES_HZ, EQ_BAND_LABELS, EqualizerConfig, EqualizerPreset,
-    EqualizerProcessor, MAX_BAND_COUNT, MAX_FFT_SIZE, MIN_BAND_COUNT, MIN_FFT_SIZE,
-    ReplayGainConfig, ReplayGainMode, ReplayGainResult, SpectrumAnalyzer, VisualizerConfig,
-    VisualizerStyle, enumerate_output_devices, is_output_device_available, render_spectrum_string,
+    EqualizerProcessor, MAX_BAND_COUNT, MAX_FFT_SIZE, MIN_BAND_COUNT, MIN_FFT_SIZE, OutputBackend,
+    OutputCapabilities, OutputMode, ReplayGainConfig, ReplayGainMode, ReplayGainResult,
+    SpectrumAnalyzer, VisualizerConfig, VisualizerStyle, available_output_backends,
+    enumerate_output_devices, is_output_device_available, query_device_capabilities,
+    render_spectrum_string,
 };
 pub use config::{
     AppConfig, ColorSpec, ConfigError, KeybindingsConfig, PlaybackConfig, ThemeConfig, ThemePreset,

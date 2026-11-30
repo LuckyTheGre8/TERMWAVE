@@ -17,9 +17,9 @@ use rodio::{ChannelCount, Player, SampleRate, Source};
 
 use super::{
     AudioError, AudioOutput, AudioSampleTap, AudioStreamInfo, DEFAULT_VOLUME_STEP, EqualizerConfig,
-    EqualizerPreset, EqualizerProcessor, FlacDecoder, OutputDeviceInfo, PlaybackState,
-    ReplayGainConfig, ReplayGainResult, SeekCapabilities, TrackQueue, ValidatedAudioFile,
-    VolumeState, compute_replay_gain, prevent_clipping, validate_audio_file,
+    EqualizerPreset, EqualizerProcessor, FlacDecoder, OutputBackend, OutputDeviceInfo, OutputMode,
+    PlaybackState, ReplayGainConfig, ReplayGainResult, SeekCapabilities, TrackQueue,
+    ValidatedAudioFile, VolumeState, compute_replay_gain, prevent_clipping, validate_audio_file,
 };
 
 /// Maximum number of decoded PCM packet buffers kept in flight.
@@ -73,6 +73,10 @@ pub struct PlaybackSnapshot {
     pub equalizer: EqualizerConfig,
     /// Preferred audio output device name (`None` = system default).
     pub output_device_preference: Option<String>,
+    /// Preferred platform audio output backend (`Auto` by default).
+    pub output_backend: OutputBackend,
+    /// Preferred output mode (`Shared` by default; `Exclusive` falls back to `Shared`).
+    pub output_mode: OutputMode,
     /// Error description recorded when playback enters [`PlaybackState::Error`].
     pub last_error: Option<String>,
 }
@@ -236,6 +240,8 @@ struct ControllerInner {
     shared_eq: Arc<SharedEqualizerState>,
     sample_tap: Arc<AudioSampleTap>,
     output_device_preference: Option<String>,
+    output_backend: OutputBackend,
+    output_mode: OutputMode,
     seek_capabilities: SeekCapabilities,
     seek_coordinator: Option<Arc<SeekCoordinator>>,
     resume_after_seek: PlaybackState,
@@ -636,6 +642,8 @@ impl ControllerInner {
             replay_gain_result: self.replay_gain_result,
             equalizer: self.equalizer,
             output_device_preference: self.output_device_preference.clone(),
+            output_backend: self.output_backend,
+            output_mode: self.output_mode,
             last_error: self.last_error.clone(),
         }
     }
@@ -1261,6 +1269,30 @@ impl PlaybackController {
             .filter(|s| !s.is_empty());
         let mut inner = self.lock_inner();
         inner.output_device_preference = normalized;
+        self.commit_and_notify(inner);
+    }
+
+    /// Returns the configured [`OutputBackend`].
+    pub fn output_backend(&self) -> OutputBackend {
+        self.lock_inner().output_backend
+    }
+
+    /// Sets the preferred [`OutputBackend`] (`Auto`, `Wasapi`, `Alsa`, `Jack`).
+    pub fn set_output_backend(&self, backend: OutputBackend) {
+        let mut inner = self.lock_inner();
+        inner.output_backend = backend;
+        self.commit_and_notify(inner);
+    }
+
+    /// Returns the configured [`OutputMode`] (`Shared` by default).
+    pub fn output_mode(&self) -> OutputMode {
+        self.lock_inner().output_mode
+    }
+
+    /// Sets the preferred [`OutputMode`] (`Shared` or `Exclusive` with shared fallback).
+    pub fn set_output_mode(&self, mode: OutputMode) {
+        let mut inner = self.lock_inner();
+        inner.output_mode = mode;
         self.commit_and_notify(inner);
     }
 
@@ -1907,19 +1939,26 @@ fn play_single_queue_track(
 
     let shared_error = Arc::new(Mutex::new(None));
     let preferred_device = controller.output_device_preference();
+    let output_backend = controller.output_backend();
+    let output_mode = controller.output_mode();
 
     let reusable_output = shared_output.take().filter(|out| {
         let matches_preference = match preferred_device.as_deref() {
             Some(target) => out.device_info().name.eq_ignore_ascii_case(target),
             None => true,
         };
-        matches_preference && out.is_device_still_available()
+        let matches_mode = out.device_info().mode == output_mode;
+        matches_preference && matches_mode && out.is_device_still_available()
     });
 
     let output = match reusable_output {
         Some(out) => out,
-        None => match AudioOutput::open_device_with_error_sink(
+        None => match AudioOutput::open_configured(
             preferred_device.as_deref(),
+            output_backend,
+            output_mode,
+            Some(stream_info.sample_rate),
+            Some(stream_info.channels),
             Some(Arc::clone(&shared_error)),
         ) {
             Ok(out) => out,

@@ -404,6 +404,10 @@ mod tests {
                 sample_rate: 48_000,
                 channels: 2,
                 sample_format: "f32".to_string(),
+                backend: "WASAPI".to_string(),
+                mode: crate::audio::OutputMode::Shared,
+                bit_perfect_verified: false,
+                fallback_reason: None,
             },
             metadata,
         });
