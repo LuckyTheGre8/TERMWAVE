@@ -8,6 +8,7 @@
 pub mod buffer;
 pub mod decoder;
 pub mod equalizer;
+pub mod http;
 pub mod output;
 pub mod playback;
 pub mod queue;
@@ -34,6 +35,10 @@ pub use decoder::{
 pub use equalizer::{
     EQ_BAND_COUNT, EQ_BAND_FREQUENCIES_HZ, EQ_BAND_LABELS, EqualizerConfig, EqualizerPreset,
     EqualizerProcessor, MAX_EQ_GAIN_DB, MIN_EQ_GAIN_DB, validate_band_gain_db,
+};
+pub use http::{
+    DEFAULT_HTTP_CONNECT_TIMEOUT, DEFAULT_HTTP_MAX_REDIRECTS, DEFAULT_HTTP_USER_AGENT,
+    HttpClientConfig, HttpStreamMetadata, HttpStreamSource, validate_http_url,
 };
 pub use output::{
     AudioDeviceDescriptor, AudioOutput, OutputBackend, OutputCapabilities, OutputDeviceInfo,
@@ -240,6 +245,44 @@ pub enum AudioError {
     /// System audio output backend failure.
     #[error("audio output backend failure: {0}")]
     Backend(String),
+
+    /// Remote audio URL is syntactically invalid or uses an unsupported scheme.
+    #[error("invalid audio stream URL '{url}': {reason}")]
+    InvalidUrl {
+        /// URL that failed validation.
+        url: String,
+        /// Explanation of why the URL is invalid.
+        reason: String,
+    },
+
+    /// HTTP/HTTPS request or server response failed.
+    #[error("HTTP audio source error for '{url}': {reason}")]
+    HttpError {
+        /// Remote URL.
+        url: String,
+        /// HTTP status code, if received.
+        status: Option<u16>,
+        /// Error description.
+        reason: String,
+    },
+
+    /// Network connection or transfer timed out.
+    #[error("network timeout accessing '{url}': {reason}")]
+    NetworkTimeout {
+        /// Remote URL.
+        url: String,
+        /// Timeout details.
+        reason: String,
+    },
+
+    /// Remote audio transfer was interrupted unexpectedly before completion.
+    #[error("audio transfer interrupted for '{url}': {reason}")]
+    TransferInterrupted {
+        /// Remote URL.
+        url: String,
+        /// Interruption details.
+        reason: String,
+    },
 
     /// Underlying I/O error while reading audio data.
     #[error("audio I/O error: {0}")]

@@ -1,8 +1,8 @@
 # Termwave Development Log & Feature Inventory
 
 **Last Updated:** 2026-11-30  
-**Current Roadmap Position:** Phase 43 / 57 (Stage 6: Streaming Infrastructure In Progress)  
-**Latest Commit:** Phase 43 (`feat: add streaming buffer architecture`)
+**Current Roadmap Position:** Phase 44 / 57 (Stage 6: Streaming Infrastructure In Progress)  
+**Latest Commit:** Phase 44 (`feat: add HTTP audio sources`)
 
 ---
 
@@ -20,7 +20,7 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 ### Verification Baseline
 - `cargo fmt --check`: Passing
 - `cargo clippy --all-targets -- -D warnings`: 0 warnings
-- `cargo test`: **204 tests passing** (164 unit tests, 14 `flac_decoding` integration tests, 26 `playback_pipeline` integration tests)
+- `cargo test`: **210 tests passing** (170 unit tests, 14 `flac_decoding` integration tests, 26 `playback_pipeline` integration tests)
 - `cargo doc --no-deps`: Clean
 - `cargo build` & `cargo build --release`: Clean
 
@@ -94,7 +94,8 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 | Phase | Title | Commit | Key Deliverables & Features |
 |---|---|---|---|
 | **42** | Generalize audio source architecture | `10076c8` `refactor: decouple playback from local files` | Added `src/audio/source.rs` (`AudioSource` trait, `SourceKind`, `SeekBehavior`, `SourceCapabilities`, `SourceLifecycleState`, `SourceDescriptor`, `LocalFileSource`, `MemoryAudioSource`, `NonSeekableSource`, `BoxedAudioSourceMediaBridge`), decoupled `FlacDecoder::from_audio_source` and `PreloadedTrack::from_local_source`, integrated into `play_single_queue_track` & `queue_gapless_next`, and verified seekable/non-seekable stream compliance. |
-| **43** | Streaming buffer architecture | `feat: add streaming buffer architecture` | Added `src/audio/buffer.rs` (`StreamBuffer`, `StreamBufferProducer`, `StreamBufferConsumer`, `StreamBufferConfig`, `BufferStatus`, `BufferedStreamSource`), bounded ring buffering with backpressure, partial-read & `Interrupted` handling, prebuffer thresholds, underrun tracking/timeouts, background producer thread isolation, and `PlaybackConfig::stream_buffer` TOML persistence. |
+| **43** | Streaming buffer architecture | `e422e08` `feat: add streaming buffer architecture` | Added `src/audio/buffer.rs` (`StreamBuffer`, `StreamBufferProducer`, `StreamBufferConsumer`, `StreamBufferConfig`, `BufferStatus`, `BufferedStreamSource`), bounded ring buffering with backpressure, partial-read & `Interrupted` handling, prebuffer thresholds, underrun tracking/timeouts, background producer thread isolation, and `PlaybackConfig::stream_buffer` TOML persistence. |
+| **44** | HTTP source | `feat: add HTTP audio sources` | Integrated `reqwest` (`blocking` + `rustls` TLS) and added `src/audio/http.rs` (`HttpStreamSource`, `HttpClientConfig`, `HttpStreamMetadata`, `validate_http_url`) supporting HTTP/HTTPS streams, response status & timeout error mapping (`AudioError::InvalidUrl`/`HttpError`/`NetworkTimeout`/`TransferInterrupted`), interrupted transfer detection, and local mock HTTP server tests. |
 
 ---
 
@@ -103,6 +104,7 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 ### Audio Engine (`src/audio/`)
 - **Audio Source Abstraction (`source.rs`)**: `AudioSource` trait decoupling decoding and playback from direct filesystem assumptions; `SourceCapabilities` (seekable, content length, MIME type, stream title), `SeekBehavior`, `SourceLifecycleState`, `SourceDescriptor`, `LocalFileSource`, `MemoryAudioSource`, `NonSeekableSource`, and `BoxedAudioSourceMediaBridge` Symphonia bridge.
 - **Streaming Buffer (`buffer.rs`)**: Thread-safe bounded ring buffer (`StreamBuffer` / `BufferedStreamSource`) with configurable capacity, prebuffering, partial-read handling, backpressure, and underrun telemetry.
+- **HTTP/HTTPS Streaming (`http.rs`)**: `HttpStreamSource` powered by `reqwest` (`rustls` TLS) feeding `BufferedStreamSource` on a background thread with connection timeouts, HTTP status validation, and truncated-transfer detection.
 - **FLAC Decoding (`decoder.rs`)**: Lossless 16-bit and 24-bit PCM decoding across 44.1 kHz, 48 kHz, 96 kHz, and 192 kHz (mono/stereo) via Symphonia; explicit `SeekCapabilities`.
 - **File Validation (`validation.rs`)**: Pre-decode validation for missing files, directories, 0-byte files, permissions/locks, extensions, and `"fLaC"` magic bytes.
 - **Output Backend (`output.rs`)**: `rodio` + `cpal` output stream initialization, device info reporting, and async device-disconnection detection.
@@ -138,6 +140,7 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 | `ctrlc` | `3.5` | Process Ctrl+C signal handling |
 | `lofty` | `0.24.0` | Audio tag and embedded artwork parsing |
 | `ratatui` | `0.29` | Terminal UI layout and widgets |
+| `reqwest` | `0.13` (`blocking`, `rustls`) | HTTP and HTTPS audio stream retrieval |
 | `rodio` | `0.23` (`playback`, `symphonia-flac`) | Audio playback output abstraction |
 | `rusqlite` | `0.34` (`bundled`) | Embedded SQLite database |
 | `symphonia` | `0.5` (`flac`) | Source-agnostic FLAC decoding |
