@@ -45,7 +45,7 @@ pub enum Commands {
     /// Launch the interactive terminal user interface.
     Tui,
 
-    /// (planned) List available audio output devices.
+    /// List available audio output devices.
     Devices,
 }
 
@@ -63,6 +63,10 @@ pub struct PlayArgs {
     /// Start playback muted (preserves configured volume level).
     #[arg(long, default_value_t = false)]
     pub mute: bool,
+
+    /// Preferred audio output device name (defaults to system default).
+    #[arg(long, value_name = "NAME")]
+    pub device: Option<String>,
 }
 
 /// Arguments for the planned `info` subcommand.
@@ -357,7 +361,22 @@ pub fn execute_with_shutdown(cli: Cli, shutdown: Arc<AtomicBool>) -> anyhow::Res
             Ok(())
         }
         Some(Commands::Devices) => {
-            anyhow::bail!("the 'devices' subcommand is planned for a future phase")
+            let devices = crate::audio::enumerate_output_devices()?;
+            if devices.is_empty() {
+                println!("No audio output devices found.");
+            } else {
+                println!("Available audio output devices:");
+                for dev in devices {
+                    let default_badge = if dev.is_default { " [default]" } else { "" };
+                    let driver_badge = dev
+                        .driver
+                        .as_deref()
+                        .map(|d| format!(" ({d})"))
+                        .unwrap_or_default();
+                    println!("  - {}{driver_badge}{default_badge}", dev.name);
+                }
+            }
+            Ok(())
         }
         None => {
             println!("{} — terminal Hi-Fi music player\n", app_banner());
@@ -377,6 +396,9 @@ fn execute_play(
     controller.set_volume_percent(args.volume)?;
     if args.mute {
         controller.mute();
+    }
+    if let Some(device) = &args.device {
+        controller.set_output_device_preference(Some(device.clone()));
     }
 
     println!("{}", app_banner());
@@ -570,6 +592,7 @@ mod tests {
                 files: vec![PathBuf::from("music/sample.flac")],
                 volume: 100,
                 mute: false,
+                device: None,
             }))
         );
 
@@ -583,6 +606,7 @@ mod tests {
                 files: vec![PathBuf::from("a.flac"), PathBuf::from("b.flac")],
                 volume: 75,
                 mute: true,
+                device: None,
             }))
         );
 
@@ -671,7 +695,8 @@ mod tests {
         assert!(execute(info).is_err());
 
         let devices = Cli::try_parse_from(["termwave", "devices"]).unwrap();
-        assert!(execute(devices).is_err());
+        assert_eq!(devices.command, Some(Commands::Devices));
+        assert!(execute(devices).is_ok());
     }
 
     #[test]

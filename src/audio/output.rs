@@ -51,6 +51,17 @@ impl fmt::Display for OutputDeviceInfo {
     }
 }
 
+/// Descriptor for an enumerated system audio output device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioDeviceDescriptor {
+    /// Human-readable device name.
+    pub name: String,
+    /// Whether this device is currently the system default output.
+    pub is_default: bool,
+    /// Platform audio driver name when reported by CPAL (e.g. `"wasapi"`, `"alsa"`).
+    pub driver: Option<String>,
+}
+
 /// Handle to an initialized system audio output stream.
 pub struct AudioOutput {
     sink: MixerDeviceSink,
@@ -80,24 +91,42 @@ impl AudioOutput {
     pub fn open_default_with_error_sink(
         error_sink: Option<Arc<Mutex<Option<AudioError>>>>,
     ) -> Result<Self, AudioError> {
-        let detected_name = detect_default_output_device().ok();
+        Self::open_device_with_error_sink(None, error_sink)
+    }
 
-        let mut sink = match error_sink {
-            Some(sink) => {
-                let error_callback = move |err: rodio::cpal::Error| {
-                    if err.kind() == rodio::cpal::ErrorKind::Xrun {
-                        return;
-                    }
-                    let audio_err = map_cpal_stream_error(&err);
-                    if let Ok(mut slot) = sink.lock() {
-                        if slot.is_none() {
-                            *slot = Some(audio_err);
-                        }
-                    }
-                };
-                open_sink_with_callback(error_callback).map_err(map_device_sink_error)?
-            }
-            None => DeviceSinkBuilder::open_default_sink().map_err(map_device_sink_error)?,
+    /// Initializes system audio output for an optional preferred device name,
+    /// falling back to the default device when `preferred_device` is `None` or blank.
+    pub fn open_device(preferred_device: Option<&str>) -> Result<Self, AudioError> {
+        Self::open_device_with_error_sink(preferred_device, None)
+    }
+
+    /// Initializes system audio output for an optional preferred device name,
+    /// routing asynchronous stream/device errors into `error_sink`.
+    pub fn open_device_with_error_sink(
+        preferred_device: Option<&str>,
+        error_sink: Option<Arc<Mutex<Option<AudioError>>>>,
+    ) -> Result<Self, AudioError> {
+        let requested = preferred_device
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+
+        let (detected_name, mut sink) = if let Some(target_name) = requested {
+            let device = find_output_device_by_name(target_name)?;
+            let actual_name = device
+                .description()
+                .map(|d| d.name().to_string())
+                .unwrap_or_else(|_| target_name.to_string());
+            let sink =
+                open_named_sink_with_callback(device, error_sink).map_err(map_device_sink_error)?;
+            (Some(actual_name), sink)
+        } else {
+            let detected_name = detect_default_output_device().ok();
+            let sink = match error_sink {
+                Some(sink_err) => open_sink_with_callback(make_cpal_error_callback(sink_err))
+                    .map_err(map_device_sink_error)?,
+                None => DeviceSinkBuilder::open_default_sink().map_err(map_device_sink_error)?,
+            };
+            (detected_name, sink)
         };
         sink.log_on_drop(false);
 
@@ -112,6 +141,11 @@ impl AudioOutput {
         Ok(Self { sink, device_info })
     }
 
+    /// Checks whether this initialized output device is still present on the host.
+    pub fn is_device_still_available(&self) -> bool {
+        is_output_device_available(&self.device_info.name)
+    }
+
     /// Returns properties of the initialized audio output device.
     pub fn device_info(&self) -> &OutputDeviceInfo {
         &self.device_info
@@ -121,6 +155,99 @@ impl AudioOutput {
     pub(crate) fn mixer(&self) -> &rodio::mixer::Mixer {
         self.sink.mixer()
     }
+}
+
+fn make_cpal_error_callback(
+    sink: Arc<Mutex<Option<AudioError>>>,
+) -> impl FnMut(rodio::cpal::Error) + Send + Clone + 'static {
+    move |err: rodio::cpal::Error| {
+        if err.kind() == rodio::cpal::ErrorKind::Xrun {
+            return;
+        }
+        let audio_err = map_cpal_stream_error(&err);
+        if let Ok(mut slot) = sink.lock()
+            && slot.is_none()
+        {
+            *slot = Some(audio_err);
+        }
+    }
+}
+
+fn open_named_sink_with_callback(
+    device: rodio::cpal::Device,
+    error_sink: Option<Arc<Mutex<Option<AudioError>>>>,
+) -> Result<MixerDeviceSink, DeviceSinkError> {
+    let builder = DeviceSinkBuilder::from_device(device)?;
+    match error_sink {
+        Some(sink) => builder
+            .with_error_callback(make_cpal_error_callback(sink))
+            .open_sink_or_fallback(),
+        None => builder.open_sink_or_fallback(),
+    }
+}
+
+fn find_output_device_by_name(target_name: &str) -> Result<rodio::cpal::Device, AudioError> {
+    let host = rodio::cpal::default_host();
+    let devices = host.output_devices().map_err(|err| {
+        AudioError::Backend(format!("failed to enumerate audio output devices: {err}"))
+    })?;
+    let target_lower = target_name.trim().to_ascii_lowercase();
+    for device in devices {
+        if let Ok(desc) = device.description()
+            && desc.name().trim().to_ascii_lowercase() == target_lower
+        {
+            return Ok(device);
+        }
+    }
+    Err(AudioError::DeviceLost(format!(
+        "selected audio output device '{target_name}' is not available"
+    )))
+}
+
+/// Enumerates available system audio output devices, marking the default device.
+pub fn enumerate_output_devices() -> Result<Vec<AudioDeviceDescriptor>, AudioError> {
+    let host = rodio::cpal::default_host();
+    let default_name = host
+        .default_output_device()
+        .and_then(|dev| dev.description().ok().map(|d| d.name().to_string()));
+    let devices = host.output_devices().map_err(|err| {
+        AudioError::Backend(format!("failed to enumerate audio output devices: {err}"))
+    })?;
+
+    let mut out = Vec::new();
+    for device in devices {
+        let Ok(desc) = device.description() else {
+            continue;
+        };
+        let driver = desc.driver().map(str::to_string);
+        if driver.as_deref() == Some("null") {
+            continue;
+        }
+        let name = desc.name().to_string();
+        let is_default = default_name
+            .as_ref()
+            .is_some_and(|def| def.eq_ignore_ascii_case(&name));
+        out.push(AudioDeviceDescriptor {
+            name,
+            is_default,
+            driver,
+        });
+    }
+    Ok(out)
+}
+
+/// Returns `true` if an audio output device with `name` is currently available.
+pub fn is_output_device_available(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    enumerate_output_devices()
+        .map(|list| {
+            list.iter()
+                .any(|dev| dev.name.trim().eq_ignore_ascii_case(trimmed))
+        })
+        .unwrap_or(false)
 }
 
 /// Opens the default output sink using a custom CPAL stream error callback.
@@ -281,6 +408,22 @@ mod tests {
             }
             Err(other) => {
                 panic!("unexpected audio output initialization error: {other}");
+            }
+        }
+    }
+
+    #[test]
+    fn enumerates_output_devices_and_rejects_missing_named_device() {
+        let err =
+            AudioOutput::open_device(Some("NonExistent Termwave Virtual DAC 9999")).unwrap_err();
+        assert!(matches!(err, AudioError::DeviceLost(_)));
+        assert!(!is_output_device_available(
+            "NonExistent Termwave Virtual DAC 9999"
+        ));
+
+        if let Ok(devices) = enumerate_output_devices() {
+            for dev in &devices {
+                assert!(!dev.name.is_empty());
             }
         }
     }

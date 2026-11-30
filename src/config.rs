@@ -367,13 +367,15 @@ impl KeybindingsConfig {
 }
 
 /// Playback preference defaults.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PlaybackConfig {
     /// Initial playback volume percentage (`0..=100`).
     pub default_volume_percent: u8,
     /// Seek step size in seconds (`1..=300`).
     pub seek_step_secs: u64,
+    /// Preferred audio output device name (`None` = system default).
+    pub output_device: Option<String>,
     /// ReplayGain normalization preferences (`Off` by default).
     pub replay_gain: ReplayGainConfig,
     /// 10-band equalizer configuration (disabled and flat by default).
@@ -387,6 +389,7 @@ impl Default for PlaybackConfig {
         Self {
             default_volume_percent: 100,
             seek_step_secs: 5,
+            output_device: None,
             replay_gain: ReplayGainConfig::default(),
             equalizer: EqualizerConfig::default(),
             visualizer: VisualizerConfig::default(),
@@ -408,6 +411,13 @@ impl PlaybackConfig {
                 "seek_step_secs {} must be between 1 and 300",
                 self.seek_step_secs
             )));
+        }
+        if let Some(dev) = &self.output_device
+            && dev.trim().is_empty()
+        {
+            return Err(ConfigError::Invalid(
+                "output_device cannot be empty or whitespace-only".to_string(),
+            ));
         }
         self.replay_gain
             .validated()

@@ -27,7 +27,10 @@ pub use equalizer::{
     EQ_BAND_COUNT, EQ_BAND_FREQUENCIES_HZ, EQ_BAND_LABELS, EqualizerConfig, EqualizerPreset,
     EqualizerProcessor, MAX_EQ_GAIN_DB, MIN_EQ_GAIN_DB, validate_band_gain_db,
 };
-pub use output::{AudioOutput, OutputDeviceInfo, detect_default_output_device};
+pub use output::{
+    AudioDeviceDescriptor, AudioOutput, OutputDeviceInfo, detect_default_output_device,
+    enumerate_output_devices, is_output_device_available,
+};
 pub use playback::{
     PlaybackController, PlaybackEvent, PlaybackSnapshot, PlaybackSummary, PlaybackTrackInfo,
     PreloadedTrack, QueueSnapshot, play_local_flac, play_local_flac_with_controller,

@@ -71,6 +71,8 @@ pub struct PlaybackSnapshot {
     pub replay_gain_result: ReplayGainResult,
     /// Active 10-band equalizer configuration (`enabled = false`, `Flat` by default).
     pub equalizer: EqualizerConfig,
+    /// Preferred audio output device name (`None` = system default).
+    pub output_device_preference: Option<String>,
     /// Error description recorded when playback enters [`PlaybackState::Error`].
     pub last_error: Option<String>,
 }
@@ -233,6 +235,7 @@ struct ControllerInner {
     equalizer: EqualizerConfig,
     shared_eq: Arc<SharedEqualizerState>,
     sample_tap: Arc<AudioSampleTap>,
+    output_device_preference: Option<String>,
     seek_capabilities: SeekCapabilities,
     seek_coordinator: Option<Arc<SeekCoordinator>>,
     resume_after_seek: PlaybackState,
@@ -632,6 +635,7 @@ impl ControllerInner {
             replay_gain: self.replay_gain,
             replay_gain_result: self.replay_gain_result,
             equalizer: self.equalizer,
+            output_device_preference: self.output_device_preference.clone(),
             last_error: self.last_error.clone(),
         }
     }
@@ -1243,6 +1247,21 @@ impl PlaybackController {
     /// Enables or disables audio sample capture for visualization.
     pub fn set_visualizer_enabled(&self, enabled: bool) {
         self.lock_inner().sample_tap.set_enabled(enabled);
+    }
+
+    /// Returns the preferred audio output device name (`None` = system default).
+    pub fn output_device_preference(&self) -> Option<String> {
+        self.lock_inner().output_device_preference.clone()
+    }
+
+    /// Sets the preferred audio output device name (`None` or blank selects the system default).
+    pub fn set_output_device_preference(&self, device_name: Option<String>) {
+        let normalized = device_name
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut inner = self.lock_inner();
+        inner.output_device_preference = normalized;
+        self.commit_and_notify(inner);
     }
 
     /// Increases volume by the default 5% step, clamped safely at unity gain (`1.0`).
@@ -1887,10 +1906,22 @@ fn play_single_queue_track(
     };
 
     let shared_error = Arc::new(Mutex::new(None));
+    let preferred_device = controller.output_device_preference();
 
-    let output = match shared_output.take() {
+    let reusable_output = shared_output.take().filter(|out| {
+        let matches_preference = match preferred_device.as_deref() {
+            Some(target) => out.device_info().name.eq_ignore_ascii_case(target),
+            None => true,
+        };
+        matches_preference && out.is_device_still_available()
+    });
+
+    let output = match reusable_output {
         Some(out) => out,
-        None => match AudioOutput::open_default_with_error_sink(Some(Arc::clone(&shared_error))) {
+        None => match AudioOutput::open_device_with_error_sink(
+            preferred_device.as_deref(),
+            Some(Arc::clone(&shared_error)),
+        ) {
             Ok(out) => out,
             Err(err) => {
                 if should_stop_now(controller, shutdown) {
@@ -3165,6 +3196,25 @@ mod tests {
         assert_eq!(custom.preset, EqualizerPreset::Custom);
         assert_eq!(custom.band_gains_db[0], 5.0);
         assert!(controller.set_equalizer_band_gain(99, 0.0).is_err());
+    }
+
+    #[test]
+    fn controller_tracks_output_device_preference() {
+        let controller = PlaybackController::new();
+        assert_eq!(controller.output_device_preference(), None);
+
+        controller.set_output_device_preference(Some("  Studio DAC  ".to_string()));
+        assert_eq!(
+            controller.output_device_preference().as_deref(),
+            Some("Studio DAC")
+        );
+        assert_eq!(
+            controller.snapshot().output_device_preference.as_deref(),
+            Some("Studio DAC")
+        );
+
+        controller.set_output_device_preference(Some("   ".to_string()));
+        assert_eq!(controller.output_device_preference(), None);
     }
 
     #[test]
