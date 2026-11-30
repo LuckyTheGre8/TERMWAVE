@@ -369,7 +369,7 @@ mod tests {
 
     use crate::audio::{
         AudioFormat, AudioStreamInfo, OutputDeviceInfo, PlaybackController, PlaybackTrackInfo,
-        ValidatedAudioFile,
+        SourceDescriptor, ValidatedAudioFile,
     };
     use crate::metadata::TrackMetadata;
 
@@ -389,6 +389,7 @@ mod tests {
                 format: AudioFormat::Flac,
                 size_bytes: 24_000_000,
             },
+            source: SourceDescriptor::local_file("/music/02_midnight_groove.flac", 24_000_000),
             stream: AudioStreamInfo {
                 codec: "FLAC",
                 sample_rate: 96_000,

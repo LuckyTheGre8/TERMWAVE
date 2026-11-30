@@ -11,6 +11,7 @@ pub mod output;
 pub mod playback;
 pub mod queue;
 pub mod replay_gain;
+pub mod source;
 pub mod validation;
 pub mod visualizer;
 pub mod volume;
@@ -41,6 +42,11 @@ pub use queue::TrackQueue;
 pub use replay_gain::{
     MAX_PREAMP_DB, MIN_PREAMP_DB, ReplayGainConfig, ReplayGainMode, ReplayGainResult,
     compute_replay_gain, db_to_linear, linear_to_db, validate_preamp_db,
+};
+pub use source::{
+    AudioSource, BoxedAudioSourceMediaBridge, LocalFileSource, MemoryAudioSource,
+    NonSeekableSource, SeekBehavior, SourceCapabilities, SourceDescriptor, SourceKind,
+    SourceLifecycleState,
 };
 pub use validation::{AudioFormat, ValidatedAudioFile, validate_audio_file};
 pub use visualizer::{

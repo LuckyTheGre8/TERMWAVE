@@ -8,8 +8,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use termwave::audio::{
-    AudioError, PlaybackController, PlaybackEvent, PlaybackState, play_local_flac,
-    play_local_flac_with_controller, play_local_playlist, play_local_playlist_with_controller,
+    AudioError, LocalFileSource, PlaybackController, PlaybackEvent, PlaybackState, PreloadedTrack,
+    SourceKind, play_local_flac, play_local_flac_with_controller, play_local_playlist,
+    play_local_playlist_with_controller,
 };
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -1255,5 +1256,44 @@ fn gapless_transitions_across_matching_and_differing_flac_formats() {
         }
         Err(AudioError::NoOutputDevice) => {}
         Err(other) => panic!("unexpected playback error: {other}"),
+    }
+}
+
+#[test]
+fn propagates_source_descriptor_and_preloads_from_local_source() {
+    let fixture = fixture_path("sine_16bit_44100_stereo.flac");
+    let local_source = LocalFileSource::open(&fixture).expect("open local source");
+    let preloaded =
+        PreloadedTrack::from_local_source(local_source).expect("preload from local source");
+
+    assert_eq!(preloaded.source.kind, SourceKind::LocalFile);
+    assert!(preloaded.source.is_local());
+    assert!(preloaded.source.is_seekable());
+    assert_eq!(
+        preloaded.source.display_name,
+        "sine_16bit_44100_stereo.flac"
+    );
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut track_loaded_source = None;
+
+    let result = play_local_flac(&fixture, shutdown, |event| {
+        if let PlaybackEvent::TrackLoaded(info) = event {
+            track_loaded_source = Some((
+                info.source.clone(),
+                info.source_id().to_string(),
+                info.is_local(),
+            ));
+        }
+    });
+
+    if result.is_ok() {
+        let (source, source_id, is_local) =
+            track_loaded_source.expect("TrackLoaded must be emitted");
+        assert_eq!(source.kind, SourceKind::LocalFile);
+        assert!(source.is_local());
+        assert!(source.is_seekable());
+        assert!(is_local);
+        assert_eq!(source_id, fixture.to_string_lossy());
     }
 }

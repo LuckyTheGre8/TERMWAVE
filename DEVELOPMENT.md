@@ -1,8 +1,8 @@
 # Termwave Development Log & Feature Inventory
 
 **Last Updated:** 2026-11-30  
-**Current Roadmap Position:** Phase 41 / 57 (Stage 5 / Milestone 5 Complete)  
-**Latest Commit:** Phase 41 (`feat: implement gapless track transitions`)
+**Current Roadmap Position:** Phase 42 / 57 (Stage 6: Streaming Infrastructure In Progress)  
+**Latest Commit:** Phase 42 (`refactor: decouple playback from local files`)
 
 ---
 
@@ -20,7 +20,7 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 ### Verification Baseline
 - `cargo fmt --check`: Passing
 - `cargo clippy --all-targets -- -D warnings`: 0 warnings
-- `cargo test`: **183 tests passing** (147 unit tests, 11 `flac_decoding` integration tests, 25 `playback_pipeline` integration tests)
+- `cargo test`: **197 tests passing** (158 unit tests, 13 `flac_decoding` integration tests, 26 `playback_pipeline` integration tests)
 - `cargo doc --no-deps`: Clean
 - `cargo build` & `cargo build --release`: Clean
 
@@ -89,11 +89,18 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 | **40** | Exclusive output investigation | `6b32272` `feat: add platform-specific exclusive output support` | Added `OutputBackend`, `OutputMode` (`Shared` fallback), `OutputCapabilities` probing (`query_device_capabilities`, `available_output_backends`), `AudioOutput::open_configured`, resampling detection, `PlaybackConfig` persistence, and `docs/EXCLUSIVE_OUTPUT.md`. |
 | **41** | Gapless playback | `feat: implement gapless track transitions` | Added `ChannelAudioSource` `source_finished` handoff, `try_prepare_gapless_next` / `append_gapless_source` / `promote_gapless_track` (`src/audio/playback.rs`), eliminated inter-track drain sleep, handled differing sample rates/channels, and added `gapless_transitions_across_matching_and_differing_flac_formats`. |
 
+### Stage 6 — Streaming Infrastructure
+
+| Phase | Title | Commit | Key Deliverables & Features |
+|---|---|---|---|
+| **42** | Generalize audio source architecture | `refactor: decouple playback from local files` | Added `src/audio/source.rs` (`AudioSource` trait, `SourceKind`, `SeekBehavior`, `SourceCapabilities`, `SourceLifecycleState`, `SourceDescriptor`, `LocalFileSource`, `MemoryAudioSource`, `NonSeekableSource`, `BoxedAudioSourceMediaBridge`), decoupled `FlacDecoder::from_audio_source` and `PreloadedTrack::from_local_source`, integrated into `play_single_queue_track` & `queue_gapless_next`, and verified seekable/non-seekable stream compliance. |
+
 ---
 
 ## 3. Feature Inventory by Subsystem
 
 ### Audio Engine (`src/audio/`)
+- **Audio Source Abstraction (`source.rs`)**: `AudioSource` trait decoupling decoding and playback from direct filesystem assumptions; `SourceCapabilities` (seekable, content length, MIME type, stream title), `SeekBehavior`, `SourceLifecycleState`, `SourceDescriptor`, `LocalFileSource`, `MemoryAudioSource`, `NonSeekableSource`, and `BoxedAudioSourceMediaBridge` Symphonia bridge.
 - **FLAC Decoding (`decoder.rs`)**: Lossless 16-bit and 24-bit PCM decoding across 44.1 kHz, 48 kHz, 96 kHz, and 192 kHz (mono/stereo) via Symphonia; explicit `SeekCapabilities`.
 - **File Validation (`validation.rs`)**: Pre-decode validation for missing files, directories, 0-byte files, permissions/locks, extensions, and `"fLaC"` magic bytes.
 - **Output Backend (`output.rs`)**: `rodio` + `cpal` output stream initialization, device info reporting, and async device-disconnection detection.
@@ -139,9 +146,8 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 
 ## 5. Remaining Roadmap
 
-- **Stage 4 (Remaining — Phases 30–33)**: Playback queue UI (`30`), interactive search UI (`31`), customizable themes & settings (`32`), terminal album artwork protocols (`33`).
-- **Stage 5 (Phases 34–41)**: Codec/bit-depth details, audio statistics, ReplayGain, equalizer, FFT spectrum visualizer, audio device selection, exclusive output (WASAPI / ALSA / PipeWire), and gapless playback.
-- **Stage 6 (Phases 42–57)**: Generalized audio sources, streaming buffer, HTTP/HTTPS FLAC streaming, Range seeking, NAS/network libraries, reconnect resilience, and final release polish.
+- **Stages 1–5 (Phases 01–41)**: Complete (Milestones 1–5: Working local FLAC player, functional audio engine, persistent music library, terminal UI, advanced Hi-Fi audio features).
+- **Stage 6 (Phases 42–57 — Streaming Infrastructure)**: Generalized audio sources (`42` - Complete), streaming buffer architecture (`43`), HTTP audio sources (`44`), remote FLAC decoding (`45`), progressive playback (`46`), network resilience (`47`), HTTP Range seeking (`48`), network music libraries (`49`), and streaming audio refinements (`50–57`).
 
 ---
 

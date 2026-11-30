@@ -17,9 +17,10 @@ use rodio::{ChannelCount, Player, SampleRate, Source};
 
 use super::{
     AudioError, AudioOutput, AudioSampleTap, AudioStreamInfo, DEFAULT_VOLUME_STEP, EqualizerConfig,
-    EqualizerPreset, EqualizerProcessor, FlacDecoder, OutputBackend, OutputDeviceInfo, OutputMode,
-    PlaybackState, ReplayGainConfig, ReplayGainResult, SeekCapabilities, TrackQueue,
-    ValidatedAudioFile, VolumeState, compute_replay_gain, prevent_clipping, validate_audio_file,
+    EqualizerPreset, EqualizerProcessor, FlacDecoder, LocalFileSource, OutputBackend,
+    OutputDeviceInfo, OutputMode, PlaybackState, ReplayGainConfig, ReplayGainResult,
+    SeekCapabilities, SourceDescriptor, TrackQueue, ValidatedAudioFile, VolumeState,
+    compute_replay_gain, prevent_clipping,
 };
 
 /// Maximum number of decoded PCM packet buffers kept in flight.
@@ -128,10 +129,12 @@ impl QueueSnapshot {
     }
 }
 
-/// A preloaded track containing validated file metadata, open decoder, and stream properties.
+/// A preloaded track containing validated file metadata, audio source descriptor, open decoder, and stream properties.
 pub struct PreloadedTrack {
     /// Validated local audio file information.
     pub file: ValidatedAudioFile,
+    /// General audio source descriptor and operational capabilities.
+    pub source: SourceDescriptor,
     /// Pre-opened and initialized FLAC decoder.
     pub decoder: FlacDecoder,
     /// Source stream properties extracted during preload.
@@ -144,6 +147,7 @@ impl fmt::Debug for PreloadedTrack {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PreloadedTrack")
             .field("file", &self.file)
+            .field("source", &self.source)
             .field("stream_info", &self.stream_info)
             .field("metadata", &self.metadata)
             .finish_non_exhaustive()
@@ -151,14 +155,22 @@ impl fmt::Debug for PreloadedTrack {
 }
 
 impl PreloadedTrack {
-    /// Opens and validates a track ahead of playback, eliminating I/O and format parsing delay.
+    /// Opens and validates a local file track ahead of playback, eliminating I/O and format parsing delay.
     pub fn preload(path: impl AsRef<Path>) -> Result<Self, AudioError> {
-        let file = validate_audio_file(path)?;
-        let decoder = FlacDecoder::open(&file.path)?;
+        let source = LocalFileSource::open(path)?;
+        Self::from_local_source(source)
+    }
+
+    /// Preloads directly from an open [`LocalFileSource`].
+    pub fn from_local_source(source: LocalFileSource) -> Result<Self, AudioError> {
+        let file = source.validated().clone();
+        let source_desc = source.descriptor();
+        let decoder = FlacDecoder::from_audio_source(Box::new(source))?;
         let stream_info = decoder.stream_info().clone();
         let metadata = crate::metadata::extract_metadata_or_default(&file.path);
         Ok(Self {
             file,
+            source: source_desc,
             decoder,
             stream_info,
             metadata,
@@ -1749,12 +1761,26 @@ impl PlaybackController {
 pub struct PlaybackTrackInfo {
     /// Validated local audio file information.
     pub file: ValidatedAudioFile,
+    /// General audio source descriptor and operational capabilities.
+    pub source: SourceDescriptor,
     /// Decoded source stream properties.
     pub stream: AudioStreamInfo,
     /// Active system audio output properties.
     pub output: OutputDeviceInfo,
     /// Extracted track tags and technical stream metadata.
     pub metadata: crate::metadata::TrackMetadata,
+}
+
+impl PlaybackTrackInfo {
+    /// Returns the unique source identifier or URI.
+    pub fn source_id(&self) -> &str {
+        &self.source.id
+    }
+
+    /// Returns `true` if this track plays completely offline without network access.
+    pub fn is_local(&self) -> bool {
+        self.source.is_local()
+    }
 }
 
 /// Lifecycle events emitted during local playback.
@@ -1888,11 +1914,17 @@ fn play_single_queue_track(
         return Ok(TrackWaitOutcome::SwitchTrack);
     }
 
-    let (validated, decoder, stream_info, metadata) = if let Some(pre) = preloaded {
-        (pre.file, pre.decoder, pre.stream_info, pre.metadata)
+    let (validated, source_desc, decoder, stream_info, metadata) = if let Some(pre) = preloaded {
+        (
+            pre.file,
+            pre.source,
+            pre.decoder,
+            pre.stream_info,
+            pre.metadata,
+        )
     } else {
-        let validated = match validate_audio_file(path) {
-            Ok(file) => file,
+        let source = match LocalFileSource::open(path) {
+            Ok(src) => src,
             Err(err) => {
                 if should_stop_now(controller, shutdown) {
                     return Ok(stop_before_worker(
@@ -1923,7 +1955,9 @@ fn play_single_queue_track(
             return Ok(TrackWaitOutcome::SwitchTrack);
         }
 
-        let decoder = match FlacDecoder::open(&validated.path) {
+        let validated = source.validated().clone();
+        let source_desc = source.descriptor();
+        let decoder = match FlacDecoder::from_audio_source(Box::new(source)) {
             Ok(dec) => dec,
             Err(err) => {
                 if should_stop_now(controller, shutdown) {
@@ -1944,7 +1978,7 @@ fn play_single_queue_track(
 
         let stream_info = decoder.stream_info().clone();
         let metadata = crate::metadata::extract_metadata_or_default(&validated.path);
-        (validated, decoder, stream_info, metadata)
+        (validated, source_desc, decoder, stream_info, metadata)
     };
 
     if should_stop_now(controller, shutdown) {
@@ -2047,6 +2081,7 @@ fn play_single_queue_track(
 
     let track_info = PlaybackTrackInfo {
         file: validated,
+        source: source_desc,
         stream: stream_info.clone(),
         output: output_info.clone(),
         metadata,
@@ -2220,6 +2255,7 @@ fn try_prepare_gapless_next(
     }
 
     let file = preloaded.file;
+    let source_desc = preloaded.source;
     let decoder = preloaded.decoder;
     let stream_info = preloaded.stream_info;
     let metadata = preloaded.metadata;
@@ -2278,6 +2314,7 @@ fn try_prepare_gapless_next(
 
     let track_info = PlaybackTrackInfo {
         file,
+        source: source_desc,
         stream: stream_info.clone(),
         output: output_info.clone(),
         metadata,

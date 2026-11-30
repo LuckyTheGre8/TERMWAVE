@@ -3,7 +3,6 @@
 //! The decoder operates on [`MediaSource`] streams rather than filesystem paths
 //! so local files and future network sources share the same decoding path.
 
-use std::fs::File;
 use std::io::{ErrorKind, Seek as _, SeekFrom};
 use std::path::Path;
 use std::time::Duration;
@@ -18,6 +17,7 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
 use super::AudioError;
+use super::source::{AudioSource, LocalFileSource};
 
 /// Maximum valid sample rate defined by the FLAC specification (655,350 Hz).
 const MAX_FLAC_SAMPLE_RATE: u32 = 655_350;
@@ -212,18 +212,17 @@ pub struct FlacDecoder {
 impl FlacDecoder {
     /// Opens a local FLAC file and prepares it for streaming decode.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AudioError> {
-        let path = path.as_ref();
-        let file = File::open(path).map_err(|err| match err.kind() {
-            ErrorKind::NotFound => AudioError::FileNotFound {
-                path: path.to_path_buf(),
-            },
-            ErrorKind::PermissionDenied => AudioError::PermissionDenied {
-                path: path.to_path_buf(),
-            },
-            _ => AudioError::Io(err),
-        })?;
-        let ext = path.extension().and_then(|e| e.to_str());
-        Self::from_source(Box::new(file), ext)
+        let source = LocalFileSource::open(path)?;
+        Self::from_audio_source(Box::new(source))
+    }
+
+    /// Creates a FLAC decoder from an [`AudioSource`] abstraction.
+    ///
+    /// Preserves seeking capabilities and format hints while remaining decoupled from filesystem paths.
+    pub fn from_audio_source(source: Box<dyn AudioSource>) -> Result<Self, AudioError> {
+        let hint = source.capabilities().format_hint.clone();
+        let media_source = source.into_media_source();
+        Self::from_source(media_source, hint.as_deref())
     }
 
     /// Creates a FLAC decoder from any [`MediaSource`] implementation.

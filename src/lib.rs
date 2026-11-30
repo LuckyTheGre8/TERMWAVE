@@ -13,10 +13,12 @@ pub mod metadata;
 pub mod tui;
 
 pub use audio::{
-    AudioDeviceDescriptor, AudioSampleTap, DEFAULT_BAND_COUNT, DEFAULT_FFT_SIZE, DEFAULT_SMOOTHING,
-    EQ_BAND_COUNT, EQ_BAND_FREQUENCIES_HZ, EQ_BAND_LABELS, EqualizerConfig, EqualizerPreset,
-    EqualizerProcessor, MAX_BAND_COUNT, MAX_FFT_SIZE, MIN_BAND_COUNT, MIN_FFT_SIZE, OutputBackend,
+    AudioDeviceDescriptor, AudioSampleTap, AudioSource, DEFAULT_BAND_COUNT, DEFAULT_FFT_SIZE,
+    DEFAULT_SMOOTHING, EQ_BAND_COUNT, EQ_BAND_FREQUENCIES_HZ, EQ_BAND_LABELS, EqualizerConfig,
+    EqualizerPreset, EqualizerProcessor, LocalFileSource, MAX_BAND_COUNT, MAX_FFT_SIZE,
+    MIN_BAND_COUNT, MIN_FFT_SIZE, MemoryAudioSource, NonSeekableSource, OutputBackend,
     OutputCapabilities, OutputMode, ReplayGainConfig, ReplayGainMode, ReplayGainResult,
+    SeekBehavior, SourceCapabilities, SourceDescriptor, SourceKind, SourceLifecycleState,
     SpectrumAnalyzer, VisualizerConfig, VisualizerStyle, available_output_backends,
     enumerate_output_devices, is_output_device_available, query_device_capabilities,
     render_spectrum_string,

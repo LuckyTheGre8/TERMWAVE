@@ -4,7 +4,10 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use termwave::audio::{AudioError, FlacDecoder};
+use termwave::audio::{
+    AudioError, FlacDecoder, LocalFileSource, MemoryAudioSource,
+    NonSeekableSource as EngineNonSeekableSource,
+};
 
 fn fixture_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -319,4 +322,37 @@ fn seeks_forward_backward_and_absolutely_across_flac_configurations() {
         });
         assert!(tail_samples <= usize::from(channels) * 2);
     }
+}
+
+#[test]
+fn decodes_from_audio_source_abstraction_with_memory_and_local_file() {
+    let bytes = fs::read(fixture_path("sine_16bit_44100_stereo.flac")).expect("read fixture bytes");
+    let mem_source = MemoryAudioSource::new("mem_sine", bytes);
+    let mut mem_decoder = FlacDecoder::from_audio_source(Box::new(mem_source))
+        .expect("decode from MemoryAudioSource");
+    assert!(mem_decoder.is_seekable());
+    let (packets, total_samples, _) = decode_all(&mut mem_decoder).expect("decode memory stream");
+    assert!(packets >= 1);
+    assert_eq!(total_samples, 4_410 * 2);
+
+    let local_source = LocalFileSource::open(fixture_path("sine_24bit_48000_stereo.flac"))
+        .expect("open LocalFileSource");
+    let local_decoder = FlacDecoder::from_audio_source(Box::new(local_source))
+        .expect("decode from LocalFileSource");
+    assert!(local_decoder.is_seekable());
+    assert_eq!(local_decoder.stream_info().sample_rate, 48_000);
+}
+
+#[test]
+fn audio_source_non_seekable_wrapper_rejects_decoder_seeking() {
+    let bytes = fs::read(fixture_path("sine_16bit_44100_stereo.flac")).expect("read fixture bytes");
+    let non_seekable = EngineNonSeekableSource::new("stream_sine", Cursor::new(bytes));
+    let mut decoder = FlacDecoder::from_audio_source(Box::new(non_seekable))
+        .expect("open from non-seekable AudioSource");
+    assert!(!decoder.is_seekable());
+    assert!(!decoder.seek_capabilities().is_seekable);
+    assert!(matches!(
+        decoder.seek(std::time::Duration::from_millis(15)),
+        Err(AudioError::SeekUnsupported(_))
+    ));
 }
