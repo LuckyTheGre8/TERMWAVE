@@ -16,6 +16,7 @@ use crate::audio::{
     EqualizerConfig, OutputBackend, OutputMode, ReplayGainConfig, StreamBufferConfig,
     VisualizerConfig,
 };
+use crate::logging::LoggingConfig;
 
 /// Errors produced when loading, validating, or persisting configuration.
 #[derive(Debug, Error)]
@@ -457,6 +458,8 @@ pub struct AppConfig {
     pub keybindings: KeybindingsConfig,
     /// Playback defaults.
     pub playback: PlaybackConfig,
+    /// Structured logging and diagnostic settings.
+    pub logging: LoggingConfig,
 }
 
 impl AppConfig {
@@ -465,6 +468,7 @@ impl AppConfig {
         self.theme.validate()?;
         self.keybindings.validate()?;
         self.playback.validate()?;
+        self.logging.validate().map_err(ConfigError::Invalid)?;
         Ok(())
     }
 
@@ -575,6 +579,7 @@ mod tests {
                 seek_step_secs: 10,
                 ..PlaybackConfig::default()
             },
+            ..AppConfig::default()
         };
 
         custom.save(&config_path).unwrap();
@@ -664,5 +669,27 @@ mod tests {
             resolve_config_path(None, None, None, None, false),
             PathBuf::from("termwave.toml")
         );
+    }
+
+    #[test]
+    fn persists_and_validates_logging_configuration() {
+        let temp_dir = std::env::temp_dir().join("termwave_phase53_logging_config");
+        let _ = fs::remove_dir_all(&temp_dir);
+        let config_path = temp_dir.join("config.toml");
+
+        let mut cfg = AppConfig::default();
+        cfg.logging.level = crate::logging::LogLevel::Debug;
+        cfg.logging.log_file = Some(temp_dir.join("termwave.log"));
+        cfg.logging.include_targets = false;
+        cfg.save(&config_path).unwrap();
+
+        let reloaded = AppConfig::load(&config_path).unwrap();
+        assert_eq!(reloaded.logging, cfg.logging);
+
+        let mut bad = AppConfig::default();
+        bad.logging.log_file = Some(PathBuf::from("   "));
+        assert!(matches!(bad.validate(), Err(ConfigError::Invalid(_))));
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

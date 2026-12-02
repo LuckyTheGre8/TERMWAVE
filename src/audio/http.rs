@@ -868,6 +868,12 @@ impl HttpStreamSource {
             } else {
                 ErrorKind::Other
             };
+            tracing::warn!(
+                url = %crate::logging::sanitize_url_for_log(&self.metadata.url),
+                target_byte = target,
+                error = %crate::logging::redact_sensitive_text(&err.to_string()),
+                "HTTP range seek request failed"
+            );
             std::io::Error::new(
                 kind,
                 format!(
@@ -1169,7 +1175,7 @@ fn send_with_bounded_retries(
                     return Ok(resp);
                 }
                 if !is_transient_http_status(status) || attempt + 1 >= total_attempts {
-                    return Err(AudioError::HttpError {
+                    let err = AudioError::HttpError {
                         url: raw_url.to_string(),
                         status: Some(status.as_u16()),
                         reason: if attempt > 0 {
@@ -1181,16 +1187,43 @@ fn send_with_bounded_retries(
                         } else {
                             format_http_status_error(status)
                         },
-                    });
+                    };
+                    tracing::error!(
+                        url = %crate::logging::sanitize_url_for_log(raw_url),
+                        status = status.as_u16(),
+                        attempts = attempt + 1,
+                        error = %crate::logging::redact_sensitive_text(&err.to_string()),
+                        "HTTP audio stream request failed"
+                    );
+                    return Err(err);
                 }
+                tracing::warn!(
+                    url = %crate::logging::sanitize_url_for_log(raw_url),
+                    status = status.as_u16(),
+                    attempt = attempt + 1,
+                    "transient HTTP status received; retrying stream open"
+                );
                 stats.disconnect_count.fetch_add(1, Ordering::AcqRel);
                 stats.set_last_error(format_http_status_error(status));
             }
             Err(err) => {
                 let retryable = err.is_timeout() || err.is_connect();
                 if !retryable || attempt + 1 >= total_attempts {
-                    return Err(map_reqwest_error(raw_url, err));
+                    let mapped = map_reqwest_error(raw_url, err);
+                    tracing::error!(
+                        url = %crate::logging::sanitize_url_for_log(raw_url),
+                        attempts = attempt + 1,
+                        error = %crate::logging::redact_sensitive_text(&mapped.to_string()),
+                        "network error opening HTTP audio stream"
+                    );
+                    return Err(mapped);
                 }
+                tracing::warn!(
+                    url = %crate::logging::sanitize_url_for_log(raw_url),
+                    attempt = attempt + 1,
+                    error = %crate::logging::redact_sensitive_text(&err.to_string()),
+                    "transient connection or timeout error opening stream; retrying"
+                );
                 stats.disconnect_count.fetch_add(1, Ordering::AcqRel);
                 stats.set_last_error(err.to_string());
             }

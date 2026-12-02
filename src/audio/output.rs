@@ -227,7 +227,13 @@ impl AudioOutput {
         target_channels: Option<u16>,
         error_sink: Option<Arc<Mutex<Option<AudioError>>>>,
     ) -> Result<Self, AudioError> {
-        let host = resolve_cpal_host(backend)?;
+        let host = resolve_cpal_host(backend).inspect_err(|err| {
+            tracing::error!(
+                backend = %backend,
+                error = %crate::logging::redact_sensitive_text(&err.to_string()),
+                "failed to resolve audio output backend"
+            );
+        })?;
         let requested = preferred_device
             .map(str::trim)
             .filter(|name| !name.is_empty());
@@ -236,7 +242,15 @@ impl AudioOutput {
         let mut fallback_reason: Option<String> = None;
 
         let (detected_name, mut sink) = if let Some(target_name) = requested {
-            let device = find_output_device_by_name_on_host(&host, target_name)?;
+            let device =
+                find_output_device_by_name_on_host(&host, target_name).inspect_err(|err| {
+                    tracing::error!(
+                        backend = %backend,
+                        device = %target_name,
+                        error = %crate::logging::redact_sensitive_text(&err.to_string()),
+                        "failed to locate requested audio output device"
+                    );
+                })?;
             let actual_name = device
                 .description()
                 .map(|d| d.name().to_string())
@@ -251,6 +265,12 @@ impl AudioOutput {
                 ) {
                     Ok(s) => s,
                     Err(reason) => {
+                        tracing::warn!(
+                            backend = %backend,
+                            device = %actual_name,
+                            reason = %reason,
+                            "exclusive audio output unavailable; falling back to shared output"
+                        );
                         actual_mode = OutputMode::Shared;
                         fallback_reason = Some(reason);
                         open_named_sink_with_callback(device, error_sink)
@@ -272,6 +292,12 @@ impl AudioOutput {
                 ) {
                     Ok(s) => s,
                     Err(reason) => {
+                        tracing::warn!(
+                            backend = %backend,
+                            device = actual_name.as_deref().unwrap_or("default"),
+                            reason = %reason,
+                            "exclusive audio output unavailable; falling back to shared output"
+                        );
                         actual_mode = OutputMode::Shared;
                         fallback_reason = Some(reason);
                         open_named_sink_with_callback(default_dev, error_sink)
@@ -280,12 +306,14 @@ impl AudioOutput {
                 };
                 (actual_name, sink)
             } else {
+                tracing::error!(backend = %backend, "no default audio output device available");
                 return Err(AudioError::NoOutputDevice);
             }
         } else if backend != OutputBackend::Auto {
-            let default_dev = host
-                .default_output_device()
-                .ok_or(AudioError::NoOutputDevice)?;
+            let default_dev = host.default_output_device().ok_or_else(|| {
+                tracing::error!(backend = %backend, "no default audio output device available");
+                AudioError::NoOutputDevice
+            })?;
             let actual_name = default_dev.description().map(|d| d.name().to_string()).ok();
             let sink = open_named_sink_with_callback(default_dev, error_sink)
                 .map_err(map_device_sink_error)?;
@@ -294,9 +322,16 @@ impl AudioOutput {
             let detected_name = detect_default_output_device().ok();
             let sink = match error_sink {
                 Some(sink_err) => open_sink_with_callback(make_cpal_error_callback(sink_err))
-                    .map_err(map_device_sink_error)?,
-                None => DeviceSinkBuilder::open_default_sink().map_err(map_device_sink_error)?,
-            };
+                    .map_err(map_device_sink_error),
+                None => DeviceSinkBuilder::open_default_sink().map_err(map_device_sink_error),
+            }
+            .inspect_err(|err| {
+                tracing::error!(
+                    backend = %backend,
+                    error = %crate::logging::redact_sensitive_text(&err.to_string()),
+                    "failed to initialize default audio output sink"
+                );
+            })?;
             (detected_name, sink)
         };
         sink.log_on_drop(false);
@@ -316,6 +351,16 @@ impl AudioOutput {
             bit_perfect_verified: false,
             fallback_reason,
         };
+
+        tracing::info!(
+            device = %device_info.name,
+            backend = %device_info.backend,
+            mode = %device_info.mode,
+            sample_rate = device_info.sample_rate,
+            channels = device_info.channels,
+            sample_format = %device_info.sample_format,
+            "audio output initialized"
+        );
 
         Ok(Self { sink, device_info })
     }
@@ -344,6 +389,10 @@ fn make_cpal_error_callback(
             return;
         }
         let audio_err = map_cpal_stream_error(&err);
+        tracing::error!(
+            error = %crate::logging::redact_sensitive_text(&audio_err.to_string()),
+            "asynchronous audio output stream error"
+        );
         if let Ok(mut slot) = sink.lock()
             && slot.is_none()
         {

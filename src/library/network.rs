@@ -341,6 +341,17 @@ pub fn discover_network_library(
     summary
         .tracks
         .sort_by(|a, b| a.source_uri.cmp(&b.source_uri));
+    for unavailable in &summary.unavailable_roots {
+        tracing::warn!(
+            location = %crate::logging::redact_sensitive_text(unavailable),
+            "network music library root unavailable; preserving cached and local tracks"
+        );
+    }
+    tracing::info!(
+        discovered_tracks = summary.tracks.len(),
+        unavailable_roots = summary.unavailable_roots.len(),
+        "completed network music library scan"
+    );
     summary
 }
 

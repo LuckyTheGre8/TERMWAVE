@@ -189,8 +189,8 @@ impl NetworkFileSource {
     pub fn open_with_config(location: &str, config: HttpClientConfig) -> Result<Self, AudioError> {
         match parse_network_location(location)? {
             NetworkLocation::WebDavUrl { url } => {
-                let http =
-                    HttpStreamSource::open_with_config(&url, config).map_err(|err| match err {
+                let http = HttpStreamSource::open_with_config(&url, config).map_err(|err| {
+                    let mapped = match err {
                         AudioError::HttpError {
                             status: None,
                             reason,
@@ -203,7 +203,18 @@ impl NetworkFileSource {
                             }
                         }
                         other => other,
-                    })?;
+                    };
+                    tracing::error!(
+                        location = %crate::logging::sanitize_url_for_log(&url),
+                        error = %crate::logging::redact_sensitive_text(&mapped.to_string()),
+                        "WebDAV audio source unavailable"
+                    );
+                    mapped
+                })?;
+                tracing::info!(
+                    location = %crate::logging::sanitize_url_for_log(&url),
+                    "opened WebDAV network audio source"
+                );
                 Ok(Self {
                     inner: NetworkFileInner::WebDav(Box::new(http)),
                 })
@@ -212,7 +223,13 @@ impl NetworkFileSource {
                 display_uri,
                 fs_path,
             } => {
-                verify_nas_path_reachable(&fs_path, &display_uri)?;
+                verify_nas_path_reachable(&fs_path, &display_uri).inspect_err(|err| {
+                    tracing::error!(
+                        location = %crate::logging::redact_sensitive_text(&display_uri),
+                        error = %crate::logging::redact_sensitive_text(&err.to_string()),
+                        "network share path unreachable"
+                    );
+                })?;
                 let validated = validate_audio_file(&fs_path).map_err(|err| match err {
                     AudioError::FileNotFound { .. } => AudioError::NetworkUnavailable {
                         location: display_uri.clone(),

@@ -267,17 +267,44 @@ impl FlacDecoder {
                 &FormatOptions::default(),
                 &MetadataOptions::default(),
             )
-            .map_err(map_probe_error)?;
+            .map_err(|err| {
+                let mapped = map_probe_error(err);
+                tracing::error!(
+                    extension_hint = extension_hint.unwrap_or("flac"),
+                    error = %crate::logging::redact_sensitive_text(&mapped.to_string()),
+                    "FLAC container probe failed"
+                );
+                mapped
+            })?;
 
         let mut format = probed.format;
-        let track = select_flac_track(&*format)?;
+        let track = select_flac_track(&*format).inspect_err(|err| {
+            tracing::error!(
+                error = %crate::logging::redact_sensitive_text(&err.to_string()),
+                "failed to select FLAC audio track"
+            );
+        })?;
         let track_id = track.id;
-        let mut info = extract_stream_info(&track.codec_params)?;
+        let mut info = extract_stream_info(&track.codec_params).inspect_err(|err| {
+            tracing::error!(
+                error = %crate::logging::redact_sensitive_text(&err.to_string()),
+                "unsupported FLAC stream parameters"
+            );
+        })?;
         info.seekable = is_seekable;
 
         let decoder = symphonia::default::get_codecs()
             .make(&track.codec_params, &DecoderOptions::default())
-            .map_err(map_decode_error)?;
+            .map_err(|err| {
+                let mapped = map_decode_error(err);
+                tracing::error!(
+                    sample_rate = info.sample_rate,
+                    channels = info.channels,
+                    error = %crate::logging::redact_sensitive_text(&mapped.to_string()),
+                    "failed to instantiate FLAC codec decoder"
+                );
+                mapped
+            })?;
 
         let mut stream_metadata = TrackMetadata {
             duration: info.duration,
@@ -477,12 +504,24 @@ impl FlacDecoder {
                     Ok(packet) => packet,
                     Err(SymphoniaError::IoError(err)) if err.kind() == ErrorKind::UnexpectedEof => {
                         self.finished = true;
-                        self.verify_clean_eof()?;
+                        self.verify_clean_eof().inspect_err(|verify_err| {
+                            tracing::error!(
+                                decoded_frames = self.decoded_frames,
+                                error = %crate::logging::redact_sensitive_text(&verify_err.to_string()),
+                                "FLAC stream ended unexpectedly"
+                            );
+                        })?;
                         return Ok(None);
                     }
                     Err(err) => {
                         self.finished = true;
-                        return Err(map_decode_error(err));
+                        let mapped = map_decode_error(err);
+                        tracing::error!(
+                            decoded_frames = self.decoded_frames,
+                            error = %crate::logging::redact_sensitive_text(&mapped.to_string()),
+                            "FLAC demuxer failed reading next packet"
+                        );
+                        return Err(mapped);
                     }
                 }
             };
@@ -495,7 +534,13 @@ impl FlacDecoder {
                 Ok(decoded) => decoded,
                 Err(err) => {
                     self.finished = true;
-                    return Err(map_decode_error(err));
+                    let mapped = map_decode_error(err);
+                    tracing::error!(
+                        decoded_frames = self.decoded_frames,
+                        error = %crate::logging::redact_sensitive_text(&mapped.to_string()),
+                        "FLAC packet decode failed"
+                    );
+                    return Err(mapped);
                 }
             };
 
@@ -505,13 +550,18 @@ impl FlacDecoder {
                 || spec.channels.count() != usize::from(self.info.channels)
             {
                 self.finished = true;
-                return Err(AudioError::UnsupportedConfiguration(format!(
+                let err = AudioError::UnsupportedConfiguration(format!(
                     "mid-stream audio parameter change ({} Hz, {} ch -> {} Hz, {} ch) is unsupported",
                     self.info.sample_rate,
                     self.info.channels,
                     spec.rate,
                     spec.channels.count()
-                )));
+                ));
+                tracing::error!(
+                    error = %err,
+                    "mid-stream audio configuration change rejected"
+                );
+                return Err(err);
             }
 
             if frames == 0 {
@@ -551,6 +601,10 @@ impl FlacDecoder {
             for &sample in samples {
                 if !sample.is_finite() {
                     self.finished = true;
+                    tracing::error!(
+                        decoded_frames = self.decoded_frames,
+                        "non-finite PCM sample encountered in decoded FLAC frame"
+                    );
                     return Err(AudioError::DecodeError(
                         "corrupted audio data: non-finite sample encountered in decoded frame"
                             .to_string(),

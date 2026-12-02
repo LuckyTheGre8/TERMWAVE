@@ -9,6 +9,7 @@ pub mod cli;
 pub mod config;
 pub mod error;
 pub mod library;
+pub mod logging;
 pub mod metadata;
 pub mod tui;
 
@@ -42,6 +43,11 @@ pub use library::{
     ScannedTrack, SearchOptions, SearchResults, TrackRecord, WebDavEntry, discover_network_library,
     index_directory, index_network_library, index_scan_summary, parse_webdav_propfind_response,
     rescan_library, scan_directories, scan_directory, spawn_directory_scan,
+};
+pub use logging::{
+    DiagnosticReport, LogLevel, LoggingConfig, LoggingError, TERMWAVE_LOG_ENV, build_env_filter,
+    generate_diagnostic_report, init_logging, recent_diagnostic_logs, redact_sensitive_text,
+    sanitize_path_for_log, sanitize_url_for_log,
 };
 pub use metadata::{
     ArtworkDimensions, ArtworkExtractOptions, ArtworkFormat, ArtworkRole, ArtworkSummary,

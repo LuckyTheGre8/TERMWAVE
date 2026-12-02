@@ -1,8 +1,8 @@
 # Termwave Development Log & Feature Inventory
 
-**Last Updated:** 2026-12-01  
-**Current Roadmap Position:** Phase 52 / 57 (Stage 7: Reliability, Performance and Release)  
-**Latest Commit:** Phase 52 (`fix: improve Windows and Linux compatibility`)
+**Last Updated:** 2026-12-02  
+**Current Roadmap Position:** Phase 53 / 57 (Stage 7: Reliability, Performance and Release)  
+**Latest Commit:** Phase 53 (`feat: add application logging`)
 
 ---
 
@@ -21,7 +21,7 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 ### Verification Baseline
 - `cargo fmt --check`: Passing
 - `cargo clippy --all-targets -- -D warnings`: 0 warnings
-- `cargo test`: **260 tests passing** (209 unit tests, 16 `flac_decoding` integration tests, 35 `playback_pipeline` integration tests)
+- `cargo test`: **265 tests passing** (214 unit tests, 16 `flac_decoding` integration tests, 35 `playback_pipeline` integration tests)
 - `cargo doc --no-deps`: Clean
 - `cargo build` & `cargo build --release`: Clean
 
@@ -109,7 +109,8 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 | **49** | Unit testing | `9134cf6` `test: expand audio engine test coverage` | Expanded unit test coverage across source handling (`source.rs`), file validation (`validation.rs`), metadata & artwork extraction (`metadata/mod.rs`, `metadata/artwork.rs`), queue history & reordering invariants (`queue.rs`), exhaustive 64-pair `PlaybackState` transition matrix & `PlaybackController` state/preference transitions (`audio/mod.rs`, `playback.rs`), and error variant coverage (`audio/mod.rs`, `error.rs`). |
 | **50** | Integration testing | `2542da0` `test: add end-to-end playback tests` | Added end-to-end integration tests in `tests/playback_pipeline.rs` covering all shipped FLAC configurations (`16/44.1`, `24/48`, `24/96`, `24/192`), unsupported/spoofed files, local library scan -> SQLite index -> queue navigation (`jump`, `enqueue`, `remove`, `previous`), mid-stream HTTP disconnect + `Range` recovery, WebDAV & unreachable SMB network preservation, and stalled-stream shutdown latency. |
 | **51** | Performance optimization | `326a41e` `perf: optimize audio processing` | Added non-blocking PCM chunk recycling between decoder worker and `ChannelAudioSource`, removed per-frame visualizer buffer `.clone()` + cached log bin bounds, buffered metadata/artwork I/O (`BufReader`), removed scanner `PathBuf` and indexer `TrackRecord` clones, cached `O(1)` browser album/artist counts, added viewport-windowed TUI list rendering and single `NowPlayingInfo` per frame, and verified load stability (`docs/PERFORMANCE.md`). |
-| **52** | Cross-platform compatibility | `fix: improve Windows and Linux compatibility` | Fixed non-`Auto` backend selection in `AudioOutput::open_configured` (`WASAPI`/`ALSA`/`JACK`), stripped Windows `\\?\` / `\\?\UNC\` verbatim prefixes in library path normalization, guarded against empty `APPDATA`/`XDG_CONFIG_HOME`/`HOME` env vars (`resolve_config_path`), added backend selection, config path, `KeyEventKind::Release`/`Repeat`, and terminal compatibility tests, and documented dependencies in `docs/PLATFORM_DEPENDENCIES.md`. |
+| **52** | Cross-platform compatibility | `550f28f` `fix: improve Windows and Linux compatibility` | Fixed non-`Auto` backend selection in `AudioOutput::open_configured` (`WASAPI`/`ALSA`/`JACK`), stripped Windows `\\?\` / `\\?\UNC\` verbatim prefixes in library path normalization, guarded against empty `APPDATA`/`XDG_CONFIG_HOME`/`HOME` env vars (`resolve_config_path`), added backend selection, config path, `KeyEventKind::Release`/`Repeat`, and terminal compatibility tests, and documented dependencies in `docs/PLATFORM_DEPENDENCIES.md`. |
+| **53** | Structured logging | `feat: add application logging` | Integrated `tracing` + `tracing-subscriber` (`src/logging.rs`), added `LogLevel`/`LoggingConfig` (`AppConfig`, `TERMWAVE_LOG`/`RUST_LOG`, `--log-level`, `--log-file`), instrumented audio initialization/fallback, decoding failures, and network failures, added URL/token/header/home-path redaction, added `termwave diagnostics` report command, and documented in `docs/LOGGING.md`. |
 
 ---
 

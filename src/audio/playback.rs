@@ -2883,7 +2883,12 @@ fn fail_and_emit(
     err: AudioError,
     on_event: &mut impl FnMut(PlaybackEvent),
 ) -> AudioError {
-    controller.fail_active(err.to_string());
+    let msg = err.to_string();
+    tracing::error!(
+        error = %crate::logging::redact_sensitive_text(&msg),
+        "playback pipeline failed"
+    );
+    controller.fail_active(msg);
     on_event(PlaybackEvent::StateChanged(PlaybackState::Error));
     err
 }
@@ -2975,6 +2980,10 @@ fn spawn_decoder_worker(
                         playback_shared.state_changed.notify_all();
                     }
                     Err(err) => {
+                        tracing::error!(
+                            error = %crate::logging::redact_sensitive_text(&err.to_string()),
+                            "decoder worker failed while seeking"
+                        );
                         if let Ok(mut slot) = shared_error.lock() {
                             *slot = Some(err);
                         }
@@ -3015,6 +3024,10 @@ fn spawn_decoder_worker(
                         playback_shared.state_changed.notify_all();
                     }
                     Err(err) => {
+                        tracing::error!(
+                            error = %crate::logging::redact_sensitive_text(&err.to_string()),
+                            "decoder worker encountered decoding failure"
+                        );
                         if let Ok(mut slot) = shared_error.lock() {
                             *slot = Some(err);
                         }

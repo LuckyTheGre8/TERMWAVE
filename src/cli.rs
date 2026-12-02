@@ -25,6 +25,14 @@ use crate::audio::{
     long_about = None
 )]
 pub struct Cli {
+    /// Override the configured logging level (error, warn, info, debug, trace).
+    #[arg(long, global = true, value_name = "LEVEL")]
+    pub log_level: Option<crate::logging::LogLevel>,
+
+    /// Append structured diagnostic logs to a file.
+    #[arg(long, global = true, value_name = "PATH", value_parser = parse_non_empty_path)]
+    pub log_file: Option<PathBuf>,
+
     /// Subcommand to execute.
     #[command(subcommand)]
     pub command: Option<Commands>,
@@ -47,6 +55,17 @@ pub enum Commands {
 
     /// List available audio output devices.
     Devices,
+
+    /// Generate a sanitized diagnostic report for troubleshooting.
+    Diagnostics(DiagnosticsArgs),
+}
+
+/// Arguments for the `diagnostics` subcommand.
+#[derive(Debug, Args, PartialEq, Eq, Default)]
+pub struct DiagnosticsArgs {
+    /// Optional output file path for saving the diagnostic report.
+    #[arg(long, value_name = "PATH", value_parser = parse_non_empty_path)]
+    pub output: Option<PathBuf>,
 }
 
 /// Arguments for the `play` subcommand.
@@ -325,6 +344,21 @@ fn spawn_stdin_control_thread(controller: PlaybackController, active: Arc<Atomic
 /// Parses arguments from the process environment and executes the selected command.
 pub fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    let config_path = crate::config::AppConfig::default_config_path();
+    let mut app_cfg = crate::config::AppConfig::load(&config_path).unwrap_or_default();
+    if let Some(level) = cli.log_level {
+        app_cfg.logging.level = level;
+    }
+    if let Some(path) = &cli.log_file {
+        app_cfg.logging.log_file = Some(path.clone());
+    }
+    let allow_stderr = !matches!(cli.command, Some(Commands::Tui));
+    crate::logging::init_logging(
+        &app_cfg.logging,
+        cli.log_level.map(|l| l.as_directive()),
+        allow_stderr,
+    )?;
+
     let shutdown = install_shutdown_handler();
     match &cli.command {
         Some(Commands::Play(args)) if io::stdin().is_terminal() => {
@@ -360,6 +394,7 @@ pub fn execute_with_shutdown(cli: Cli, shutdown: Arc<AtomicBool>) -> anyhow::Res
             crate::tui::run_tui(shutdown)?;
             Ok(())
         }
+        Some(Commands::Diagnostics(args)) => execute_diagnostics(&args),
         Some(Commands::Devices) => {
             let backends = crate::audio::available_output_backends();
             let backend_list: Vec<String> = backends.iter().map(ToString::to_string).collect();
@@ -411,6 +446,29 @@ pub fn execute_with_shutdown(cli: Cli, shutdown: Arc<AtomicBool>) -> anyhow::Res
             Ok(())
         }
     }
+}
+
+fn execute_diagnostics(args: &DiagnosticsArgs) -> anyhow::Result<()> {
+    let config_path = crate::config::AppConfig::default_config_path();
+    let app_cfg = crate::config::AppConfig::load(&config_path).unwrap_or_default();
+    let report = crate::logging::generate_diagnostic_report(&app_cfg, &config_path);
+    let rendered = report.to_formatted_text();
+
+    if let Some(output_path) = &args.output {
+        if let Some(parent) = output_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(output_path, &rendered)?;
+        println!(
+            "Diagnostic report written to {}",
+            crate::logging::sanitize_path_for_log(output_path)
+        );
+    } else {
+        print!("{rendered}");
+    }
+    Ok(())
 }
 
 fn execute_play(
@@ -945,5 +1003,40 @@ mod tests {
             ),
             Err(crate::audio::AudioError::InvalidVolume(_))
         ));
+    }
+
+    #[test]
+    fn parses_logging_flags_and_writes_diagnostic_report() {
+        let cli = Cli::try_parse_from([
+            "termwave",
+            "--log-level",
+            "debug",
+            "--log-file",
+            "termwave.log",
+            "diagnostics",
+        ])
+        .unwrap();
+        assert_eq!(cli.log_level, Some(crate::logging::LogLevel::Debug));
+        assert_eq!(cli.log_file, Some(PathBuf::from("termwave.log")));
+        assert_eq!(
+            cli.command,
+            Some(Commands::Diagnostics(DiagnosticsArgs { output: None }))
+        );
+
+        let report_path = std::env::temp_dir().join("termwave_phase53_diag_report.txt");
+        let _ = std::fs::remove_file(&report_path);
+        let cli_write = Cli::try_parse_from([
+            "termwave",
+            "diagnostics",
+            "--output",
+            report_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        execute(cli_write).expect("diagnostics command should succeed");
+
+        let written = std::fs::read_to_string(&report_path).expect("read diagnostic output");
+        assert!(written.contains("Termwave Diagnostic Report"));
+        assert!(written.contains("Audio Subsystem"));
+        let _ = std::fs::remove_file(&report_path);
     }
 }
