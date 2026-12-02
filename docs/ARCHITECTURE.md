@@ -9,26 +9,34 @@ src/
 ├── main.rs            # Thin binary entry point (propagates anyhow::Result)
 ├── lib.rs             # Library root exposing top-level module boundaries
 ├── cli.rs             # CLI command interface and user-facing entry flow
+├── logging.rs         # Tracing initialization, redaction, and diagnostic reports
 ├── audio/             # Audio engine boundary
 │   ├── mod.rs         # PlaybackState lifecycle and AudioError definitions
+│   ├── source.rs      # Generalized AudioSource trait, LocalFileSource, Memory/NonSeekable
+│   ├── buffer.rs      # Bounded ring buffer (StreamBuffer / BufferedStreamSource)
+│   ├── http.rs        # Reqwest HTTP/HTTPS source, Range seeking, and recovery policy
+│   ├── network.rs     # WebDAV & SMB/UNC/mountpoint NetworkFileSource
 │   ├── validation.rs  # Local audio file existence, permission, and format validation
 │   ├── decoder.rs     # Source-agnostic Symphonia FLAC decoder and AudioStreamInfo
-│   ├── output.rs      # Encapsulated rodio/cpal system audio output initialization
+│   ├── output.rs      # Encapsulated rodio/cpal output & exclusive rate-matching fallback
+│   ├── replay_gain.rs # Optional ReplayGain track/album scaling + preamp + clipping guard
+│   ├── equalizer.rs   # Optional 10-band ISO RBJ biquad equalizer processor
+│   ├── visualizer.rs  # Lock-free AudioSampleTap & zero-alloc radix-2 FFT SpectrumAnalyzer
 │   ├── queue.rs       # Ordered track queue, history stacks, and boundary guards
 │   ├── volume.rs      # Volume normalization, range validation, mute, and clipping guard
-│   └── playback.rs    # Bounded-channel decoder worker and rodio playback pipeline
+│   └── playback.rs    # Decoder worker w/ buffer recycling, PlaybackController & gapless flow
 ├── metadata/          # Tag and embedded artwork extraction boundary
-├── library/           # Music library scanning, search, and SQLite boundary
+├── library/           # Scanning, SQLite persistence, search, favorites, history, network
 ├── tui/               # Ratatui + Crossterm terminal user interface
-├── config.rs          # User preferences and platform-aware defaults
+├── config.rs          # Versioned AppConfig, v0/v1 migration, and atomic TOML persistence
 └── error.rs           # Unified TermwaveError and crate Result<T> alias
 ```
 
 ## Module Responsibilities and Boundaries
 
 ### `cli` (`src/cli.rs`)
-- Parses command-line arguments and subcommands using `clap` (`play <file>`, `tui`, plus planned `info`, `scan`, and `devices` subcommands).
-- Handles command-line entry, `--help` / `--version`, and delegates work to lower-level subsystems (`audio`, `tui`).
+- Parses command-line arguments and subcommands using `clap` (`play <file>...`, `tui`, `devices`, `diagnostics`, `config path|show|init|reset`, plus planned `info` and `scan` subcommands) alongside global `--log-level` and `--log-file` options.
+- Handles command-line entry, `--help` / `--version`, applies persisted `AppConfig` playback defaults, and delegates work to lower-level subsystems (`audio`, `tui`, `logging`, `config`).
 - Must not own decoding, audio device management, or database logic.
 
 ### `tui` (`src/tui/mod.rs`, `src/tui/terminal.rs`, `src/tui/layout.rs`, `src/tui/browser.rs`, `src/tui/now_playing.rs`, `src/tui/keymap.rs`, `src/tui/search.rs`, `src/tui/theme.rs`, `src/tui/artwork.rs`)
@@ -101,12 +109,13 @@ src/
   - `HistoryRecorder` (`HistoryPolicy`) avoids excessive SQLite writes by filtering brief skips below `min_duration` and buffering entries for single-transaction batch flushes.
 - Basic single-file playback must work independently without requiring the library database.
 
-### `config` (`src/config.rs`)
-- Owns application settings (`AppConfig`), defaults, validation, and preference persistence.
+### `config` (`src/config.rs`) & `logging` (`src/logging.rs`)
+- `src/config.rs` owns versioned `AppConfig` (`CURRENT_CONFIG_VERSION = 2`), validation, atomic TOML saves, invalid-file recovery (`.invalid.bak`), and `migrate_toml_value()` upgrades from legacy v0/v1 schemas.
+- `src/logging.rs` configures `tracing` + `tracing-subscriber` (`LogLevel`, `TERMWAVE_LOG`/`RUST_LOG`, `--log-level`, non-intrusive TUI stderr suppression), redacts URLs/headers/tokens/home-paths, and builds `DiagnosticReport` snapshots.
 
 ## Error-Handling Conventions
 
-1. **Domain errors (`thiserror`):** Each subsystem defines a `#[non_exhaustive]` error enum using `thiserror::Error` (e.g., `AudioError`, `MetadataError`, `LibraryError`, `ConfigError`). Subsystems do not depend on each other's error types.
+1. **Domain errors (`thiserror`):** Each subsystem defines a `#[non_exhaustive]` error enum using `thiserror::Error` (e.g., `AudioError`, `MetadataError`, `LibraryError`, `ConfigError`, `LoggingError`, `TuiError`). Subsystems do not depend on each other's error types.
 2. **Library boundary (`TermwaveError`):** `src/error.rs` unifies subsystem errors via `#[from]` conversions into `TermwaveError` and exposes `termwave::error::Result<T>`.
 3. **Application / CLI boundary (`anyhow`):** `cli::run()` and `main()` return `anyhow::Result<()>` so user-facing entry points can attach contextual messages with `.context(...)` without erasing structured errors inside the core library.
 
@@ -115,19 +124,9 @@ src/
 - **Offline-first:** Local playback, metadata reading, and library browsing must never require internet connectivity or external services.
 - **Linux and Windows:** Platform-specific audio backend logic (WASAPI on Windows, PipeWire/ALSA on Linux) and terminal behavior must stay isolated behind clean subsystem boundaries.
 
-## Gapless Playback and Preloading Architecture (Phase 15 & Phase 41)
-
-In Phase 15, Termwave establishes the architectural foundation for seamless transitions between consecutive playlist tracks:
+## Gapless Playback & Preloading Architecture (Phase 15 & Phase 41)
 
 1. **Queue Lookahead:** `TrackQueue::peek_next()` and `remaining_tracks()` allow the engine and UI to inspect upcoming tracks without perturbing the active track index or visited history.
-2. **Decoder Preloading:** While the current track's ring buffer drains to the hardware device, `PreloadedTrack::preload()` validates the next file and initializes the Symphonia FLAC format reader and codec ahead of time. When the track advances, startup I/O is already complete.
-3. **Audio Stream Reuse:** Reusing `AudioOutput` across playlist items eliminates CPAL/WASAPI/ALSA stream teardown and recreation delays, reducing transition time from ~100–200ms to under 2ms.
-4. **State Preservation:** Volume, mute state, session listening duration, and visited history stacks are preserved across track boundaries.
-
-### Current Gapless Limitations and Phase 41 Roadmap
-
-While Phase 15 drastically reduces transition delays, full bit-perfect gapless transitions require addressing specific hardware and format constraints:
-
-- **Sample Rate & Channel Layout Differences:** In shared output mode, the OS audio engine resamples streams to the device rate. In exclusive mode (WASAPI Exclusive / ALSA direct in Phase 40/41), differing sample rates (e.g. 44.1 kHz to 96 kHz) necessitate reconfiguring the DAC clock, which introduces an unavoidable hardware resync delay. True gapless requires identical stream sample formats.
-- **Buffer Starvation vs. Direct Sample Stitching:** Current architecture instantiates a new `Player` on the shared output mixer once the previous player drains. Phase 41 will implement continuous sample stitching feeding multiple tracks into a single uninterrupted audio source buffer to prevent mixer starvation.
-- **FLAC Padding & Encoder Delay:** Unlike lossy MP3/AAC files with priming/padding samples, FLAC audio frames preserve original PCM sample boundaries. Non-standard variable block sizes or padding blocks are handled by Symphonia frame decoding.
+2. **Decoder Preloading:** While the current track's buffer drains, `PreloadedTrack::preload()` / `PreloadedTrack::from_local_source()` validates the next file and initializes the Symphonia FLAC reader/decoder ahead of time off the audio thread.
+3. **Continuous Sample Stitching & Stream Reuse:** `ChannelAudioSource` signals `source_finished` upon exhaustion and `append_gapless_source` queues consecutive preloaded tracks directly onto the active `AudioOutput` mixer (`promote_gapless_track`) with recycled `Vec<f32>` chunk buffers; when sample rate or channel layout differs, `SwitchTrack` reuses `AudioOutput` cleanly with minimal transition delay.
+4. **Hardware Constraints:** True bit-perfect hardware output still depends on exclusive driver support (`WASAPI` exclusive / direct `ALSA hw:`), whereas shared OS mixers resample differing rates automatically. See [docs/EXCLUSIVE_OUTPUT.md](EXCLUSIVE_OUTPUT.md) for backend details.

@@ -1,8 +1,8 @@
 # Termwave Development Log & Feature Inventory
 
 **Last Updated:** 2026-12-02  
-**Current Roadmap Position:** Phase 54 / 57 (Stage 7: Reliability, Performance and Release)  
-**Latest Commit:** Phase 54 (`feat: persist user preferences`)
+**Current Roadmap Position:** Phase 55 / 57 (Stage 7: Reliability, Performance and Release)  
+**Latest Commit:** Phase 55 (`docs: complete project documentation`)
 
 ---
 
@@ -111,7 +111,8 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 | **51** | Performance optimization | `326a41e` `perf: optimize audio processing` | Added non-blocking PCM chunk recycling between decoder worker and `ChannelAudioSource`, removed per-frame visualizer buffer `.clone()` + cached log bin bounds, buffered metadata/artwork I/O (`BufReader`), removed scanner `PathBuf` and indexer `TrackRecord` clones, cached `O(1)` browser album/artist counts, added viewport-windowed TUI list rendering and single `NowPlayingInfo` per frame, and verified load stability (`docs/PERFORMANCE.md`). |
 | **52** | Cross-platform compatibility | `550f28f` `fix: improve Windows and Linux compatibility` | Fixed non-`Auto` backend selection in `AudioOutput::open_configured` (`WASAPI`/`ALSA`/`JACK`), stripped Windows `\\?\` / `\\?\UNC\` verbatim prefixes in library path normalization, guarded against empty `APPDATA`/`XDG_CONFIG_HOME`/`HOME` env vars (`resolve_config_path`), added backend selection, config path, `KeyEventKind::Release`/`Repeat`, and terminal compatibility tests, and documented dependencies in `docs/PLATFORM_DEPENDENCIES.md`. |
 | **53** | Structured logging | `5171a20` `feat: add application logging` | Integrated `tracing` + `tracing-subscriber` (`src/logging.rs`), added `LogLevel`/`LoggingConfig` (`AppConfig`, `TERMWAVE_LOG`/`RUST_LOG`, `--log-level`, `--log-file`), instrumented audio initialization/fallback, decoding failures, and network failures, added URL/token/header/home-path redaction, added `termwave diagnostics` report command, and documented in `docs/LOGGING.md`. |
-| **54** | Configuration persistence | `feat: persist user preferences` | Added versioned `AppConfig` (`CURRENT_CONFIG_VERSION = 2`), `LibraryConfig`, atomic TOML `save()`, `migrate_toml_value()` (v0/v1 -> v2 schema/key migration with `.bak` backup), `load_or_default_with_report()` invalid-config recovery, `termwave config path|show|init|reset`, TUI/CLI preference persistence (`TuiState::persist_config`, `play` defaults), and `docs/CONFIGURATION.md`. |
+| **54** | Configuration persistence | `36be235` `feat: persist user preferences` | Added versioned `AppConfig` (`CURRENT_CONFIG_VERSION = 2`), `LibraryConfig`, atomic TOML `save()`, `migrate_toml_value()` (v0/v1 -> v2 schema/key migration with `.bak` backup), `load_or_default_with_report()` invalid-config recovery, `termwave config path|show|init|reset`, TUI/CLI preference persistence (`TuiState::persist_config`, `play` defaults), and `docs/CONFIGURATION.md`. |
+| **55** | Documentation | `docs: complete project documentation` | Completed project documentation: rewrote `README.md` (installation, dependencies, keyboard shortcuts, audio architecture, supported formats, streaming capabilities, troubleshooting), added `CONTRIBUTING.md`, and updated `docs/ARCHITECTURE.md` to reflect the complete Phase 01–54 codebase. |
 
 ---
 
