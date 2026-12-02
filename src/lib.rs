@@ -29,7 +29,8 @@ pub use audio::{
     verify_nas_path_reachable,
 };
 pub use config::{
-    AppConfig, ColorSpec, ConfigError, KeybindingsConfig, PlaybackConfig, ThemeConfig, ThemePreset,
+    AppConfig, CURRENT_CONFIG_VERSION, ColorSpec, ConfigError, ConfigLoadReport, ConfigLoadStatus,
+    KeybindingsConfig, LibraryConfig, PlaybackConfig, ThemeConfig, ThemePreset, migrate_toml_value,
     parse_color_spec,
 };
 

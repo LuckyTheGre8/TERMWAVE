@@ -18,13 +18,30 @@ use crate::audio::{
 };
 use crate::logging::LoggingConfig;
 
-/// Errors produced when loading, validating, or persisting configuration.
+/// Current configuration schema version written by this release of Termwave.
+pub const CURRENT_CONFIG_VERSION: u32 = 2;
+
+/// Returns the current schema version for serde default initialization.
+const fn default_config_version() -> u32 {
+    CURRENT_CONFIG_VERSION
+}
+
+/// Errors produced when loading, migrating, validating, or persisting configuration.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ConfigError {
     /// Configuration contains an invalid value or conflicting keybinding.
     #[error("invalid configuration: {0}")]
     Invalid(String),
+
+    /// Configuration schema version is newer than this binary supports.
+    #[error("unsupported configuration version {found} (max supported: {max_supported})")]
+    UnsupportedVersion {
+        /// Version number found in the config file.
+        found: u32,
+        /// Highest version supported by this release.
+        max_supported: u32,
+    },
 
     /// Failed to parse TOML configuration data.
     #[error("configuration parse error: {0}")]
@@ -448,46 +465,261 @@ impl PlaybackConfig {
     }
 }
 
+/// Persistent user library paths and scanning preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LibraryConfig {
+    /// Directories included in the user's local music library.
+    pub paths: Vec<PathBuf>,
+    /// Whether to scan configured library directories automatically on startup.
+    pub scan_on_startup: bool,
+    /// Whether directory scans verify `"fLaC"` magic headers on each track.
+    pub verify_headers: bool,
+}
+
+impl LibraryConfig {
+    /// Validates configured library paths.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for path in &self.paths {
+            if path.as_os_str().is_empty() || path.to_string_lossy().trim().is_empty() {
+                return Err(ConfigError::Invalid(
+                    "library.paths entries cannot be empty or whitespace-only".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Outcome describing how configuration was loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigLoadStatus {
+    /// Loaded cleanly at [`CURRENT_CONFIG_VERSION`].
+    Loaded,
+    /// No config file existed on disk; default configuration was used.
+    DefaultUsed,
+    /// Config file was migrated from an older schema version.
+    Migrated {
+        /// Previous schema version (`0` = unversioned legacy TOML).
+        from_version: u32,
+        /// Human-readable descriptions of migrated keys/sections.
+        notes: Vec<String>,
+    },
+    /// Existing config file was invalid/corrupt and safely fell back to defaults.
+    RecoveredFromInvalid {
+        /// Diagnostic reason explaining why the file could not be loaded.
+        reason: String,
+        /// Backup path if the invalid file was preserved as `.invalid.bak`.
+        backup_path: Option<PathBuf>,
+    },
+}
+
+/// Metadata returned when loading configuration with fallback and migration reporting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigLoadReport {
+    /// Config file path inspected.
+    pub path: PathBuf,
+    /// Load/migration/recovery status.
+    pub status: ConfigLoadStatus,
+}
+
 /// Top-level Termwave application configuration.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    /// Schema version of this configuration file.
+    #[serde(default = "default_config_version")]
+    pub config_version: u32,
     /// Terminal UI theme and color settings.
     pub theme: ThemeConfig,
     /// Customizable global keyboard shortcuts.
     pub keybindings: KeybindingsConfig,
     /// Playback defaults.
     pub playback: PlaybackConfig,
+    /// Music library preferences.
+    pub library: LibraryConfig,
     /// Structured logging and diagnostic settings.
     pub logging: LoggingConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            config_version: CURRENT_CONFIG_VERSION,
+            theme: ThemeConfig::default(),
+            keybindings: KeybindingsConfig::default(),
+            playback: PlaybackConfig::default(),
+            library: LibraryConfig::default(),
+            logging: LoggingConfig::default(),
+        }
+    }
 }
 
 impl AppConfig {
     /// Validates all configuration sections.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.config_version > CURRENT_CONFIG_VERSION {
+            return Err(ConfigError::UnsupportedVersion {
+                found: self.config_version,
+                max_supported: CURRENT_CONFIG_VERSION,
+            });
+        }
         self.theme.validate()?;
         self.keybindings.validate()?;
         self.playback.validate()?;
+        self.library.validate()?;
         self.logging.validate().map_err(ConfigError::Invalid)?;
         Ok(())
     }
 
-    /// Loads configuration from `path`, returning sensible defaults if the file
-    /// does not exist yet.
+    /// Parses, migrates (from v0/v1 schemas if needed), and validates TOML text.
+    ///
+    /// Returns the resolved [`AppConfig`], detected source schema version, and migration notes.
+    pub fn from_toml_str_migrated(raw: &str) -> Result<(Self, u32, Vec<String>), ConfigError> {
+        let value: toml::Value =
+            toml::from_str(raw).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        migrate_toml_value(value)
+    }
+
+    /// Strictly loads, migrates in memory, and validates configuration from `path`.
+    ///
+    /// Returns [`AppConfig::default`] when `path` does not exist yet. Returns an
+    /// error if the existing file contains malformed TOML, unsupported schema version,
+    /// or invalid field values.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
         if !path.exists() {
             return Ok(Self::default());
         }
         let raw = fs::read_to_string(path)?;
-        let config: Self = toml::from_str(&raw).map_err(|e| ConfigError::Parse(e.to_string()))?;
-        config.validate()?;
+        let (config, _, _) = Self::from_toml_str_migrated(&raw)?;
         Ok(config)
     }
 
-    /// Validates and persists configuration as pretty TOML at `path`.
+    /// Loads configuration from `path`, handling migration and recovering cleanly to defaults
+    /// if the file is corrupted or invalid.
+    ///
+    /// When `persist_migration` is `true` and an older config schema was upgraded cleanly, the
+    /// migrated config is saved back to `path` (backing up `.v<N>.bak` first). When
+    /// `backup_invalid` is `true` and an existing config fails parsing or validation, it is
+    /// copied to `<filename>.invalid.bak` before returning [`AppConfig::default`].
+    pub fn load_or_default_with_report(
+        path: impl AsRef<Path>,
+        persist_migration: bool,
+        backup_invalid: bool,
+    ) -> (Self, ConfigLoadReport) {
+        let path = path.as_ref().to_path_buf();
+        if !path.exists() {
+            return (
+                Self::default(),
+                ConfigLoadReport {
+                    path,
+                    status: ConfigLoadStatus::DefaultUsed,
+                },
+            );
+        }
+
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                let reason = err.to_string();
+                tracing::warn!(
+                    path = %crate::logging::sanitize_path_for_log(&path),
+                    error = %reason,
+                    "failed to read config file; falling back to defaults"
+                );
+                return (
+                    Self::default(),
+                    ConfigLoadReport {
+                        path,
+                        status: ConfigLoadStatus::RecoveredFromInvalid {
+                            reason,
+                            backup_path: None,
+                        },
+                    },
+                );
+            }
+        };
+
+        match Self::from_toml_str_migrated(&raw) {
+            Ok((config, from_version, notes)) => {
+                let status = if from_version < CURRENT_CONFIG_VERSION {
+                    tracing::info!(
+                        path = %crate::logging::sanitize_path_for_log(&path),
+                        from_version,
+                        to_version = CURRENT_CONFIG_VERSION,
+                        migrations = notes.len(),
+                        "migrated user configuration schema"
+                    );
+                    if persist_migration {
+                        let backup_name = format!(
+                            "{}.v{from_version}.bak",
+                            path.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("config.toml")
+                        );
+                        let backup_path = path.with_file_name(backup_name);
+                        if !backup_path.exists() {
+                            let _ = fs::copy(&path, &backup_path);
+                        }
+                        if let Err(err) = config.save(&path) {
+                            tracing::warn!(
+                                path = %crate::logging::sanitize_path_for_log(&path),
+                                error = %err,
+                                "failed to persist migrated configuration"
+                            );
+                        }
+                    }
+                    ConfigLoadStatus::Migrated {
+                        from_version,
+                        notes,
+                    }
+                } else {
+                    ConfigLoadStatus::Loaded
+                };
+                (config, ConfigLoadReport { path, status })
+            }
+            Err(err) => {
+                let reason = err.to_string();
+                let backup_path = if backup_invalid {
+                    let backup_name = format!(
+                        "{}.invalid.bak",
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("config.toml")
+                    );
+                    let candidate = path.with_file_name(backup_name);
+                    fs::copy(&path, &candidate).ok().map(|_| candidate)
+                } else {
+                    None
+                };
+                tracing::warn!(
+                    path = %crate::logging::sanitize_path_for_log(&path),
+                    error = %reason,
+                    "invalid configuration detected; using defaults"
+                );
+                (
+                    Self::default(),
+                    ConfigLoadReport {
+                        path,
+                        status: ConfigLoadStatus::RecoveredFromInvalid {
+                            reason,
+                            backup_path,
+                        },
+                    },
+                )
+            }
+        }
+    }
+
+    /// Validates and persists configuration atomically as pretty TOML at `path`.
     pub fn save(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
-        self.validate()?;
+        let mut to_save = self.clone();
+        if to_save.config_version < CURRENT_CONFIG_VERSION {
+            to_save.config_version = CURRENT_CONFIG_VERSION;
+        }
+        to_save.validate()?;
+
         let path = path.as_ref();
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -495,8 +727,20 @@ impl AppConfig {
             fs::create_dir_all(parent)?;
         }
         let encoded =
-            toml::to_string_pretty(self).map_err(|e| ConfigError::Serialize(e.to_string()))?;
-        fs::write(path, encoded)?;
+            toml::to_string_pretty(&to_save).map_err(|e| ConfigError::Serialize(e.to_string()))?;
+
+        // Write to a sibling temp file first so crashes never leave a truncated config.toml.
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("config.toml");
+        let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+        fs::write(&tmp_path, encoded)?;
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            // Clean fallback for filesystems where rename over existing target needs replace/remove.
+            let _ = fs::remove_file(&tmp_path);
+            return Err(ConfigError::Io(err));
+        }
         Ok(())
     }
 
@@ -510,6 +754,136 @@ impl AppConfig {
             cfg!(target_os = "windows"),
         )
     }
+}
+
+/// Migrates a parsed TOML configuration tree from legacy unversioned (v0) or v1 schemas
+/// up to [`CURRENT_CONFIG_VERSION`], validates it, and returns migration notes.
+pub fn migrate_toml_value(
+    mut value: toml::Value,
+) -> Result<(AppConfig, u32, Vec<String>), ConfigError> {
+    let table = value.as_table_mut().ok_or_else(|| {
+        ConfigError::Parse("top-level TOML configuration must be a table".to_string())
+    })?;
+
+    let source_version = match table.get("config_version") {
+        None => 0_u32,
+        Some(toml::Value::Integer(v)) if *v >= 0 => u32::try_from(*v).unwrap_or(u32::MAX),
+        Some(other) => {
+            return Err(ConfigError::Invalid(format!(
+                "config_version must be a non-negative integer, got {other}"
+            )));
+        }
+    };
+
+    if source_version > CURRENT_CONFIG_VERSION {
+        return Err(ConfigError::UnsupportedVersion {
+            found: source_version,
+            max_supported: CURRENT_CONFIG_VERSION,
+        });
+    }
+
+    let mut notes = Vec::new();
+
+    if source_version < CURRENT_CONFIG_VERSION {
+        // v0 -> current: rename legacy top-level [audio] section into [playback]
+        if let Some(legacy_audio) = table.remove("audio")
+            && let Some(audio_tbl) = legacy_audio.as_table()
+        {
+            let playback_tbl = table
+                .entry("playback")
+                .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+            if let Some(target) = playback_tbl.as_table_mut() {
+                for (k, v) in audio_tbl {
+                    target.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                notes.push("migrated legacy [audio] section to [playback]".to_string());
+            }
+        }
+
+        // v0 -> current: rename legacy top-level [log] section into [logging]
+        if let Some(legacy_log) = table.remove("log")
+            && let Some(log_tbl) = legacy_log.as_table()
+        {
+            let logging_tbl = table
+                .entry("logging")
+                .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+            if let Some(target) = logging_tbl.as_table_mut() {
+                for (k, v) in log_tbl {
+                    target.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                notes.push("migrated legacy [log] section to [logging]".to_string());
+            }
+        }
+
+        // Migrate deprecated keys inside [theme]
+        if let Some(toml::Value::Table(theme_tbl)) = table.get_mut("theme")
+            && let Some(name_val) = theme_tbl.remove("name")
+            && !theme_tbl.contains_key("preset")
+        {
+            theme_tbl.insert("preset".to_string(), name_val);
+            notes.push("migrated legacy theme.name to theme.preset".to_string());
+        }
+
+        // Migrate deprecated keys inside [playback]
+        if let Some(toml::Value::Table(pb_tbl)) = table.get_mut("playback") {
+            for (old_key, new_key) in [
+                ("volume_percent", "default_volume_percent"),
+                ("device", "output_device"),
+                ("backend", "output_backend"),
+                ("mode", "output_mode"),
+            ] {
+                if let Some(old_val) = pb_tbl.remove(old_key)
+                    && !pb_tbl.contains_key(new_key)
+                {
+                    pb_tbl.insert(new_key.to_string(), old_val);
+                    notes.push(format!("migrated playback.{old_key} to playback.{new_key}"));
+                }
+            }
+            if let Some(buf_size) = pb_tbl.remove("buffer_size_bytes") {
+                let sb_tbl = pb_tbl
+                    .entry("stream_buffer")
+                    .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+                if let Some(target) = sb_tbl.as_table_mut()
+                    && !target.contains_key("capacity_bytes")
+                {
+                    target.insert("capacity_bytes".to_string(), buf_size);
+                    notes.push(
+                        "migrated playback.buffer_size_bytes to playback.stream_buffer.capacity_bytes"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+
+        // Migrate deprecated [library].directories -> [library].paths
+        if let Some(toml::Value::Table(lib_tbl)) = table.get_mut("library")
+            && let Some(dirs) = lib_tbl.remove("directories")
+            && !lib_tbl.contains_key("paths")
+        {
+            lib_tbl.insert("paths".to_string(), dirs);
+            notes.push("migrated library.directories to library.paths".to_string());
+        }
+
+        if source_version == 0 {
+            notes.push(format!(
+                "upgraded unversioned configuration to config_version {CURRENT_CONFIG_VERSION}"
+            ));
+        } else {
+            notes.push(format!(
+                "upgraded configuration from config_version {source_version} to {CURRENT_CONFIG_VERSION}"
+            ));
+        }
+        table.insert(
+            "config_version".to_string(),
+            toml::Value::Integer(i64::from(CURRENT_CONFIG_VERSION)),
+        );
+    }
+
+    let config: AppConfig = value
+        .try_into()
+        .map_err(|e: toml::de::Error| ConfigError::Parse(e.to_string()))?;
+    config.validate()?;
+    Ok((config, source_version, notes))
 }
 
 fn non_empty_env(val: Option<&std::ffi::OsStr>) -> Option<&std::ffi::OsStr> {
@@ -689,6 +1063,163 @@ mod tests {
         let mut bad = AppConfig::default();
         bad.logging.log_file = Some(PathBuf::from("   "));
         assert!(matches!(bad.validate(), Err(ConfigError::Invalid(_))));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn migrates_legacy_unversioned_and_v1_configs_to_current_schema() {
+        let temp_dir = std::env::temp_dir().join("termwave_phase54_migration");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let path = temp_dir.join("config.toml");
+
+        let legacy_toml = r#"
+[theme]
+name = "amber"
+
+[audio]
+volume_percent = 72
+device = "USB DAC"
+backend = "wasapi"
+mode = "exclusive"
+buffer_size_bytes = 262144
+
+[log]
+level = "info"
+
+[library]
+directories = ["/srv/flac"]
+scan_on_startup = true
+"#;
+        fs::write(&path, legacy_toml).unwrap();
+
+        let (migrated, report) = AppConfig::load_or_default_with_report(&path, true, true);
+        assert_eq!(migrated.config_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(migrated.theme.preset, ThemePreset::Amber);
+        assert_eq!(migrated.playback.default_volume_percent, 72);
+        assert_eq!(migrated.playback.output_device.as_deref(), Some("USB DAC"));
+        assert_eq!(migrated.playback.output_backend, OutputBackend::Wasapi);
+        assert_eq!(migrated.playback.output_mode, OutputMode::Exclusive);
+        assert_eq!(migrated.playback.stream_buffer.capacity_bytes, 262_144);
+        assert_eq!(migrated.logging.level, crate::logging::LogLevel::Info);
+        assert_eq!(migrated.library.paths, vec![PathBuf::from("/srv/flac")]);
+        assert!(migrated.library.scan_on_startup);
+        assert!(matches!(
+            report.status,
+            ConfigLoadStatus::Migrated {
+                from_version: 0,
+                ..
+            }
+        ));
+
+        // Backup of legacy v0 config is preserved alongside the upgraded config
+        let backup = temp_dir.join("config.toml.v0.bak");
+        assert!(backup.exists());
+
+        // Subsequent load sees CURRENT_CONFIG_VERSION with no re-migration needed
+        let (reloaded, second_report) = AppConfig::load_or_default_with_report(&path, true, true);
+        assert_eq!(reloaded, migrated);
+        assert_eq!(second_report.status, ConfigLoadStatus::Loaded);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn recovers_gracefully_from_corrupt_invalid_and_future_version_configs() {
+        let temp_dir = std::env::temp_dir().join("termwave_phase54_recovery");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        // 1. Malformed TOML syntax
+        let corrupt_path = temp_dir.join("corrupt.toml");
+        fs::write(&corrupt_path, "[playback\nbroken = ===").unwrap();
+        assert!(matches!(
+            AppConfig::load(&corrupt_path),
+            Err(ConfigError::Parse(_))
+        ));
+        let (fallback, report) = AppConfig::load_or_default_with_report(&corrupt_path, false, true);
+        assert_eq!(fallback, AppConfig::default());
+        assert!(matches!(
+            report.status,
+            ConfigLoadStatus::RecoveredFromInvalid {
+                backup_path: Some(_),
+                ..
+            }
+        ));
+        assert!(temp_dir.join("corrupt.toml.invalid.bak").exists());
+
+        // 2. Semantic validation failure
+        let bad_val_path = temp_dir.join("bad_val.toml");
+        fs::write(&bad_val_path, "[playback]\ndefault_volume_percent = 250\n").unwrap();
+        assert!(matches!(
+            AppConfig::load(&bad_val_path),
+            Err(ConfigError::Invalid(_))
+        ));
+        let (fallback2, report2) =
+            AppConfig::load_or_default_with_report(&bad_val_path, false, false);
+        assert_eq!(fallback2, AppConfig::default());
+        assert!(matches!(
+            report2.status,
+            ConfigLoadStatus::RecoveredFromInvalid {
+                backup_path: None,
+                ..
+            }
+        ));
+
+        // 3. Future unknown config_version
+        let future_path = temp_dir.join("future.toml");
+        fs::write(&future_path, "config_version = 999\n").unwrap();
+        assert!(matches!(
+            AppConfig::load(&future_path),
+            Err(ConfigError::UnsupportedVersion {
+                found: 999,
+                max_supported: CURRENT_CONFIG_VERSION
+            })
+        ));
+        let (fallback3, report3) =
+            AppConfig::load_or_default_with_report(&future_path, false, false);
+        assert_eq!(fallback3, AppConfig::default());
+        assert!(matches!(
+            report3.status,
+            ConfigLoadStatus::RecoveredFromInvalid { .. }
+        ));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn validates_library_paths_and_saves_atomically_without_leaving_temp_files() {
+        let temp_dir = std::env::temp_dir().join("termwave_phase54_atomic");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let path = temp_dir.join("config.toml");
+
+        let mut bad = AppConfig::default();
+        bad.library.paths.push(PathBuf::from("   "));
+        assert!(matches!(bad.save(&path), Err(ConfigError::Invalid(_))));
+        assert!(!path.exists());
+
+        let mut cfg = AppConfig::default();
+        cfg.library.paths.push(PathBuf::from("/music/lossless"));
+        cfg.save(&path).unwrap();
+        cfg.theme = ThemeConfig::from_preset(ThemePreset::Forest);
+        cfg.save(&path).unwrap();
+
+        let reloaded = AppConfig::load(&path).unwrap();
+        assert_eq!(reloaded.theme.preset, ThemePreset::Forest);
+        assert_eq!(
+            reloaded.library.paths,
+            vec![PathBuf::from("/music/lossless")]
+        );
+
+        // Ensure no leftover .tmp files remain in directory
+        let entries: Vec<_> = fs::read_dir(&temp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["config.toml".to_string()]);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

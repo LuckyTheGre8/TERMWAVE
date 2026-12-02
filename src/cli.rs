@@ -58,6 +58,9 @@ pub enum Commands {
 
     /// Generate a sanitized diagnostic report for troubleshooting.
     Diagnostics(DiagnosticsArgs),
+
+    /// Inspect, initialize, or reset persistent user configuration.
+    Config(ConfigArgs),
 }
 
 /// Arguments for the `diagnostics` subcommand.
@@ -68,6 +71,31 @@ pub struct DiagnosticsArgs {
     pub output: Option<PathBuf>,
 }
 
+/// Arguments for the `config` subcommand.
+#[derive(Debug, Args, PartialEq, Eq)]
+pub struct ConfigArgs {
+    /// Configuration action to perform.
+    #[command(subcommand)]
+    pub action: ConfigAction,
+
+    /// Optional custom configuration file path (defaults to platform user config).
+    #[arg(long, global = true, value_name = "PATH", value_parser = parse_non_empty_path)]
+    pub path: Option<PathBuf>,
+}
+
+/// Subcommands under `termwave config`.
+#[derive(Debug, Subcommand, PartialEq, Eq)]
+pub enum ConfigAction {
+    /// Print the active configuration file path.
+    Path,
+    /// Display the effective TOML configuration (migrating legacy schemas if present).
+    Show,
+    /// Write a default configuration file if none exists yet.
+    Init,
+    /// Overwrite the configuration file with clean default settings.
+    Reset,
+}
+
 /// Arguments for the `play` subcommand.
 #[derive(Debug, Args, PartialEq, Eq)]
 pub struct PlayArgs {
@@ -75,15 +103,15 @@ pub struct PlayArgs {
     #[arg(value_name = "FILE", required = true, num_args = 1.., value_parser = parse_non_empty_path)]
     pub files: Vec<PathBuf>,
 
-    /// Initial playback volume percentage (0..=100).
-    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u8).range(0..=100))]
-    pub volume: u8,
+    /// Initial playback volume percentage (0..=100, defaults to persisted config).
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..=100))]
+    pub volume: Option<u8>,
 
     /// Start playback muted (preserves configured volume level).
     #[arg(long, default_value_t = false)]
     pub mute: bool,
 
-    /// Preferred audio output device name (defaults to system default).
+    /// Preferred audio output device name (defaults to persisted config or system default).
     #[arg(long, value_name = "NAME")]
     pub device: Option<String>,
 }
@@ -345,7 +373,8 @@ fn spawn_stdin_control_thread(controller: PlaybackController, active: Arc<Atomic
 pub fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let config_path = crate::config::AppConfig::default_config_path();
-    let mut app_cfg = crate::config::AppConfig::load(&config_path).unwrap_or_default();
+    let (mut app_cfg, _) =
+        crate::config::AppConfig::load_or_default_with_report(&config_path, false, false);
     if let Some(level) = cli.log_level {
         app_cfg.logging.level = level;
     }
@@ -395,6 +424,7 @@ pub fn execute_with_shutdown(cli: Cli, shutdown: Arc<AtomicBool>) -> anyhow::Res
             Ok(())
         }
         Some(Commands::Diagnostics(args)) => execute_diagnostics(&args),
+        Some(Commands::Config(args)) => execute_config(&args),
         Some(Commands::Devices) => {
             let backends = crate::audio::available_output_backends();
             let backend_list: Vec<String> = backends.iter().map(ToString::to_string).collect();
@@ -450,7 +480,8 @@ pub fn execute_with_shutdown(cli: Cli, shutdown: Arc<AtomicBool>) -> anyhow::Res
 
 fn execute_diagnostics(args: &DiagnosticsArgs) -> anyhow::Result<()> {
     let config_path = crate::config::AppConfig::default_config_path();
-    let app_cfg = crate::config::AppConfig::load(&config_path).unwrap_or_default();
+    let (app_cfg, _) =
+        crate::config::AppConfig::load_or_default_with_report(&config_path, false, false);
     let report = crate::logging::generate_diagnostic_report(&app_cfg, &config_path);
     let rendered = report.to_formatted_text();
 
@@ -471,19 +502,99 @@ fn execute_diagnostics(args: &DiagnosticsArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn execute_config(args: &ConfigArgs) -> anyhow::Result<()> {
+    let target_path = args
+        .path
+        .clone()
+        .unwrap_or_else(crate::config::AppConfig::default_config_path);
+
+    match &args.action {
+        ConfigAction::Path => {
+            println!("{}", target_path.display());
+        }
+        ConfigAction::Show => {
+            let (cfg, report) =
+                crate::config::AppConfig::load_or_default_with_report(&target_path, true, true);
+            match &report.status {
+                crate::config::ConfigLoadStatus::Migrated {
+                    from_version,
+                    notes,
+                } => {
+                    eprintln!(
+                        "Note: migrated config from v{from_version} to v{}: {}",
+                        crate::config::CURRENT_CONFIG_VERSION,
+                        notes.join("; ")
+                    );
+                }
+                crate::config::ConfigLoadStatus::RecoveredFromInvalid {
+                    reason,
+                    backup_path,
+                } => {
+                    eprintln!(
+                        "Warning: invalid configuration ({reason}); displaying defaults{}",
+                        backup_path
+                            .as_ref()
+                            .map(|b| format!(" (backup saved to {})", b.display()))
+                            .unwrap_or_default()
+                    );
+                }
+                crate::config::ConfigLoadStatus::Loaded
+                | crate::config::ConfigLoadStatus::DefaultUsed => {}
+            }
+            let rendered = toml::to_string_pretty(&cfg)?;
+            print!("{rendered}");
+        }
+        ConfigAction::Init => {
+            if target_path.exists() {
+                println!(
+                    "Configuration file already exists at {}",
+                    target_path.display()
+                );
+            } else {
+                crate::config::AppConfig::default().save(&target_path)?;
+                println!("Default configuration written to {}", target_path.display());
+            }
+        }
+        ConfigAction::Reset => {
+            crate::config::AppConfig::default().save(&target_path)?;
+            println!(
+                "Configuration reset to defaults at {}",
+                target_path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn execute_play(
     args: &PlayArgs,
     controller: PlaybackController,
     shutdown: Arc<AtomicBool>,
     show_controls_hint: bool,
 ) -> anyhow::Result<()> {
-    controller.set_volume_percent(args.volume)?;
+    let config_path = crate::config::AppConfig::default_config_path();
+    let (app_cfg, _) =
+        crate::config::AppConfig::load_or_default_with_report(&config_path, true, true);
+
+    let effective_volume = args
+        .volume
+        .unwrap_or(app_cfg.playback.default_volume_percent);
+    controller.set_volume_percent(effective_volume)?;
     if args.mute {
         controller.mute();
     }
-    if let Some(device) = &args.device {
-        controller.set_output_device_preference(Some(device.clone()));
+    let effective_device = args
+        .device
+        .clone()
+        .or_else(|| app_cfg.playback.output_device.clone());
+    if let Some(device) = effective_device {
+        controller.set_output_device_preference(Some(device));
     }
+    controller.set_output_backend(app_cfg.playback.output_backend);
+    controller.set_output_mode(app_cfg.playback.output_mode);
+    let _ = controller.set_replay_gain_config(app_cfg.playback.replay_gain);
+    let _ = controller.set_equalizer_config(app_cfg.playback.equalizer);
+    controller.set_visualizer_enabled(app_cfg.playback.visualizer.enabled);
 
     println!("{}", app_banner());
     let observer = controller.clone();
@@ -722,7 +833,7 @@ mod tests {
             cli.command,
             Some(Commands::Play(PlayArgs {
                 files: vec![PathBuf::from("music/sample.flac")],
-                volume: 100,
+                volume: None,
                 mute: false,
                 device: None,
             }))
@@ -736,7 +847,7 @@ mod tests {
             multi.command,
             Some(Commands::Play(PlayArgs {
                 files: vec![PathBuf::from("a.flac"), PathBuf::from("b.flac")],
-                volume: 75,
+                volume: Some(75),
                 mute: true,
                 device: None,
             }))
@@ -1038,5 +1149,52 @@ mod tests {
         assert!(written.contains("Termwave Diagnostic Report"));
         assert!(written.contains("Audio Subsystem"));
         let _ = std::fs::remove_file(&report_path);
+    }
+
+    #[test]
+    fn executes_config_init_show_and_reset_commands() {
+        let dir = std::env::temp_dir().join("termwave_phase54_cli_config");
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_path = dir.join("config.toml");
+
+        let init_cli = Cli::try_parse_from([
+            "termwave",
+            "config",
+            "--path",
+            cfg_path.to_str().unwrap(),
+            "init",
+        ])
+        .unwrap();
+        execute(init_cli).expect("config init should succeed");
+        assert!(cfg_path.exists());
+
+        // Customize, show, and reset cleanly back to defaults
+        let mut custom = crate::config::AppConfig::load(&cfg_path).unwrap();
+        custom.playback.default_volume_percent = 64;
+        custom.save(&cfg_path).unwrap();
+
+        let show_cli = Cli::try_parse_from([
+            "termwave",
+            "config",
+            "--path",
+            cfg_path.to_str().unwrap(),
+            "show",
+        ])
+        .unwrap();
+        execute(show_cli).expect("config show should succeed");
+
+        let reset_cli = Cli::try_parse_from([
+            "termwave",
+            "config",
+            "--path",
+            cfg_path.to_str().unwrap(),
+            "reset",
+        ])
+        .unwrap();
+        execute(reset_cli).expect("config reset should succeed");
+        let reset_cfg = crate::config::AppConfig::load(&cfg_path).unwrap();
+        assert_eq!(reset_cfg, crate::config::AppConfig::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

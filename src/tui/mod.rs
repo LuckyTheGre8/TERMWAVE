@@ -28,7 +28,7 @@ use crate::audio::{
     AudioError, AudioSampleTap, PlaybackController, PlaybackSnapshot, PlaybackState, QueueSnapshot,
     SpectrumAnalyzer,
 };
-use crate::config::{AppConfig, ThemeConfig};
+use crate::config::{AppConfig, ConfigError, ThemeConfig};
 use crate::library::{LibraryDatabase, LibraryError};
 
 pub use artwork::{
@@ -148,6 +148,8 @@ pub struct TuiState {
     pub visualizer_bands: Vec<f32>,
     /// Selection cursor for the Queue section.
     queue_cursor: ListCursor,
+    /// Optional filesystem path where TUI preference changes are persisted.
+    config_path: Option<PathBuf>,
 }
 
 impl Default for TuiState {
@@ -183,7 +185,22 @@ impl TuiState {
             visualizer: SpectrumAnalyzer::new(vis_cfg.fft_size, vis_cfg.band_count),
             visualizer_bands: vec![0.0; vis_cfg.band_count],
             queue_cursor: ListCursor::default(),
+            config_path: None,
         }
+    }
+
+    /// Associates a configuration file path so TUI preference changes persist on disk.
+    pub fn with_config_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.config_path = Some(path.into());
+        self
+    }
+
+    /// Persists the current [`AppConfig`] if a config path is configured.
+    pub fn persist_config(&self) -> Result<(), ConfigError> {
+        if let Some(path) = &self.config_path {
+            self.config.save(path)?;
+        }
+        Ok(())
     }
 
     /// Creates a [`TuiState`] initialized from an [`AppConfig`].
@@ -228,12 +245,16 @@ impl TuiState {
         self.needs_redraw = true;
     }
 
-    /// Cycles to the next built-in theme preset and updates [`TuiTheme`].
+    /// Cycles to the next built-in theme preset, updates [`TuiTheme`], and
+    /// persists preferences when a config path is attached.
     pub fn cycle_theme_preset(&mut self) {
         let next_preset = self.config.theme.preset.next();
         self.config.theme = ThemeConfig::from_preset(next_preset);
         self.theme = TuiTheme::from_config(&self.config.theme);
         self.needs_redraw = true;
+        if let Err(err) = self.persist_config() {
+            tracing::warn!(error = %err, "failed to persist updated theme preference");
+        }
     }
 
     /// Creates a [`TuiState`] preloaded with tracks, albums, artists, favorites,
@@ -591,7 +612,8 @@ pub fn run_tui(shutdown: Arc<AtomicBool>) -> Result<(), TuiError> {
     run_tui_with_controller(PlaybackController::new(), shutdown)
 }
 
-/// Launches the interactive terminal user interface connected to `controller`.
+/// Launches the interactive terminal user interface connected to `controller`,
+/// loading persisted preferences and saving TUI changes to the default config file.
 pub fn run_tui_with_controller(
     controller: PlaybackController,
     shutdown: Arc<AtomicBool>,
@@ -600,9 +622,24 @@ pub fn run_tui_with_controller(
         return Err(TuiError::NotATerminal);
     }
 
+    let config_path = AppConfig::default_config_path();
+    let (config, _report) = AppConfig::load_or_default_with_report(&config_path, true, true);
+    let _ = controller.set_volume_percent(config.playback.default_volume_percent);
+    controller.set_output_device_preference(config.playback.output_device.clone());
+    controller.set_output_backend(config.playback.output_backend);
+    controller.set_output_mode(config.playback.output_mode);
+    let _ = controller.set_replay_gain_config(config.playback.replay_gain);
+    let _ = controller.set_equalizer_config(config.playback.equalizer);
+
+    let initial_state = TuiState::from_config(config).with_config_path(config_path);
     let mut terminal = TuiTerminal::enter()?;
-    let result =
-        run_tui_loop_with_controller(&mut terminal, &controller, shutdown, DEFAULT_TICK_RATE);
+    let result = run_tui_loop_with_state(
+        &mut terminal,
+        &controller,
+        shutdown,
+        DEFAULT_TICK_RATE,
+        initial_state,
+    );
     let restore_res = terminal.restore();
 
     result?;
@@ -627,7 +664,16 @@ pub fn run_tui_loop_with_controller<B: Backend>(
     shutdown: Arc<AtomicBool>,
     tick_rate: Duration,
 ) -> Result<TuiState, TuiError> {
-    let mut state = TuiState::new();
+    run_tui_loop_with_state(terminal, controller, shutdown, tick_rate, TuiState::new())
+}
+
+fn run_tui_loop_with_state<B: Backend>(
+    terminal: &mut TuiTerminal<B>,
+    controller: &PlaybackController,
+    shutdown: Arc<AtomicBool>,
+    tick_rate: Duration,
+    mut state: TuiState,
+) -> Result<TuiState, TuiError> {
     let sample_tap = controller.sample_tap();
     sample_tap.set_enabled(state.config.playback.visualizer.enabled);
     state.sync_playback(controller.snapshot());
@@ -1326,5 +1372,29 @@ mod tests {
         state.library.page_down(NavSection::Artists, 250);
         let artist_frame = render_to_string(100, 24, &state);
         assert!(artist_frame.contains("Artist 0250"));
+    }
+
+    #[test]
+    fn persists_theme_changes_when_config_path_is_attached() {
+        use crate::config::ThemePreset;
+
+        let temp_dir = std::env::temp_dir().join("termwave_phase54_tui_persist");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        let cfg_path = temp_dir.join("config.toml");
+
+        let mut state = TuiState::new().with_config_path(&cfg_path);
+        assert_eq!(state.config.theme.preset, ThemePreset::Midnight);
+
+        state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Char('t'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(state.config.theme.preset, ThemePreset::Ocean);
+        assert!(cfg_path.exists());
+
+        let reloaded = AppConfig::load(&cfg_path).expect("reload persisted TUI config");
+        assert_eq!(reloaded.theme.preset, ThemePreset::Ocean);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

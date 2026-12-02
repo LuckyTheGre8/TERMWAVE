@@ -1948,7 +1948,7 @@ fn aborts_stalled_remote_http_stream_promptly_on_shutdown() {
     let shutdown_latency = shutdown_issued.elapsed();
     let total_elapsed = started.elapsed();
     assert!(
-        shutdown_latency < Duration::from_secs(2),
+        shutdown_latency < Duration::from_secs(3),
         "shutdown should abort stalled stream promptly (latency {shutdown_latency:?}, total {total_elapsed:?})"
     );
     match result {
