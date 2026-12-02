@@ -1,5 +1,6 @@
-# Rust build artifacts
+# Rust build and distribution artifacts
 /target/
+/dist/
 **/*.rs.bk
 *.pdb
 

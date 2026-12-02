@@ -4,6 +4,8 @@
 //! audio playback, metadata extraction, library persistence, configuration,
 //! and terminal/CLI presentation remain decoupled.
 
+#![forbid(unsafe_code)]
+
 pub mod audio;
 pub mod cli;
 pub mod config;

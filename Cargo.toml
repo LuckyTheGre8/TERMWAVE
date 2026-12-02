@@ -1,14 +1,14 @@
 [package]
 name = "termwave"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.87"
+license = "MIT OR Apache-2.0"
 description = "A lightweight, cross-platform, lossless-first terminal Hi-Fi music player"
 readme = "README.md"
 keywords = ["audio", "flac", "music", "player", "terminal"]
 categories = ["multimedia::audio", "command-line-utilities"]
 
-# Dependencies are introduced incrementally per roadmap phase.
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.6", features = ["derive"] }

@@ -194,9 +194,12 @@ See [docs/NETWORK_LIBRARIES.md](docs/NETWORK_LIBRARIES.md) for setup and behavio
 
 ## Documentation Index
 
+- [CHANGELOG.md](CHANGELOG.md) — Release notes (`v1.0.0`)
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Development workflow, coding standards, and verification checklist
+- [SECURITY.md](SECURITY.md) — Security controls, audit summary, and vulnerability reporting
 - [DEVELOPMENT.md](DEVELOPMENT.md) — Complete phase-by-phase engineering history
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Subsystem architecture and invariants
+- [docs/LICENSES.md](docs/LICENSES.md) — Dependency license audit (`MIT OR Apache-2.0` + 317 resolved crates)
 - [docs/PLATFORM_DEPENDENCIES.md](docs/PLATFORM_DEPENDENCIES.md) — Windows & Linux build dependencies and terminal support
 - [docs/CONFIGURATION.md](docs/CONFIGURATION.md) — Configuration persistence and schema migration
 - [docs/LOGGING.md](docs/LOGGING.md) — `tracing` integration, redaction rules, and diagnostic reports

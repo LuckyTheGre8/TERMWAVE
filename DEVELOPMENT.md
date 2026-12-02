@@ -1,8 +1,8 @@
 # Termwave Development Log & Feature Inventory
 
 **Last Updated:** 2026-12-02  
-**Current Roadmap Position:** Phase 56 / 57 (Stage 7: Reliability, Performance and Release)  
-**Latest Commit:** Phase 56 (`ci: add automated build and test workflows`)
+**Current Roadmap Position:** Phase 57 / 57 (Stage 7: Reliability, Performance and Release — Complete)  
+**Latest Commit:** Phase 57 (`chore: prepare v1.0.0 release`, tagged `v1.0.0`)
 
 ---
 
@@ -17,6 +17,7 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 - **Milestone 4 — Full Interactive Terminal Music Player** (Stage 4, Phases 24–33): Complete
 - **Milestone 5 — Advanced Hi-Fi Audio Player** (Stage 5, Phases 34–41): Complete
 - **Milestone 6 — Local and Network Music Playback** (Stage 6, Phases 42–48): Complete
+- **Milestone 7 — Termwave v1.0** (Stage 7, Phases 49–57): Complete
 
 ### Verification Baseline
 - `cargo fmt --check`: Passing
@@ -113,7 +114,8 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 | **53** | Structured logging | `5171a20` `feat: add application logging` | Integrated `tracing` + `tracing-subscriber` (`src/logging.rs`), added `LogLevel`/`LoggingConfig` (`AppConfig`, `TERMWAVE_LOG`/`RUST_LOG`, `--log-level`, `--log-file`), instrumented audio initialization/fallback, decoding failures, and network failures, added URL/token/header/home-path redaction, added `termwave diagnostics` report command, and documented in `docs/LOGGING.md`. |
 | **54** | Configuration persistence | `36be235` `feat: persist user preferences` | Added versioned `AppConfig` (`CURRENT_CONFIG_VERSION = 2`), `LibraryConfig`, atomic TOML `save()`, `migrate_toml_value()` (v0/v1 -> v2 schema/key migration with `.bak` backup), `load_or_default_with_report()` invalid-config recovery, `termwave config path|show|init|reset`, TUI/CLI preference persistence (`TuiState::persist_config`, `play` defaults), and `docs/CONFIGURATION.md`. |
 | **55** | Documentation | `be4b5cc` `docs: complete project documentation` | Completed project documentation: rewrote `README.md` (installation, dependencies, keyboard shortcuts, audio architecture, supported formats, streaming capabilities, troubleshooting), added `CONTRIBUTING.md`, and updated `docs/ARCHITECTURE.md` to reflect the complete Phase 01–54 codebase. |
-| **56** | Continuous integration | `ci: add automated build and test workflows` | Configured GitHub Actions workflow (`.github/workflows/ci.yml`) and PR checklist (`.github/PULL_REQUEST_TEMPLATE.md`) validating PRs and `main` pushes with `cargo fmt --all -- --check`, Linux/Windows `cargo clippy --locked --all-targets -- -D warnings`, Linux/Windows `cargo test --locked`, MSRV `1.87.0` + `cargo doc --locked --no-deps`, `Swatinem/rust-cache@v2` dependency caching, and release builds (`x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`). |
+| **56** | Continuous integration | `5309c09` `ci: add automated build and test workflows` | Configured GitHub Actions workflow (`.github/workflows/ci.yml`) and PR checklist (`.github/PULL_REQUEST_TEMPLATE.md`) validating PRs and `main` pushes with `cargo fmt --all -- --check`, Linux/Windows `cargo clippy --locked --all-targets -- -D warnings`, Linux/Windows `cargo test --locked`, MSRV `1.87.0` + `cargo doc --locked --no-deps`, `Swatinem/rust-cache@v2` dependency caching, and release builds (`x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`). |
+| **57** | Release preparation | `chore: prepare v1.0.0 release` (`v1.0.0`) | Finalized `1.0.0` version and `MIT OR Apache-2.0` licensing (`Cargo.toml`, `LICENSE-MIT`, `LICENSE-APACHE`), added `#![forbid(unsafe_code)]`, audited all 317 transitive dependency licenses (`docs/LICENSES.md`) and security controls (`SECURITY.md`), created `CHANGELOG.md` release notes and `.github/workflows/release.yml` binary packaging workflow, packaged & verified `dist/termwave-v1.0.0-windows-x86_64.zip` + release binary execution, and tagged `v1.0.0`. |
 
 ---
 
