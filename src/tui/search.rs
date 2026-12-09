@@ -213,6 +213,11 @@ impl SearchViewState {
     pub fn select_last(&mut self) {
         self.cursor.last(self.items.len());
     }
+
+    /// Selects a specific search result index.
+    pub fn select_index(&mut self, index: usize) {
+        self.cursor.select(index, self.items.len());
+    }
 }
 
 fn contains_ci(haystack: Option<&str>, needle_lower: &str) -> bool {

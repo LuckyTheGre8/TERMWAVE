@@ -3,6 +3,7 @@
 use std::io::{self, Stdout};
 use std::sync::Once;
 
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -23,6 +24,12 @@ pub fn restore_terminal_state() -> io::Result<()> {
     }
 
     let mut stdout = io::stdout();
+    if let Err(err) = execute!(stdout, DisableMouseCapture)
+        && first_err.is_none()
+    {
+        first_err = Some(err);
+    }
+
     if let Err(err) = execute!(stdout, LeaveAlternateScreen)
         && first_err.is_none()
     {
@@ -55,14 +62,24 @@ pub struct TuiTerminal<B: Backend = CrosstermBackend<Stdout>> {
 }
 
 impl TuiTerminal<CrosstermBackend<Stdout>> {
-    /// Enters raw mode and the alternate screen, returning an initialized Ratatui terminal.
+    /// Enters raw mode and the alternate screen with mouse capture enabled.
     pub fn enter() -> io::Result<Self> {
+        Self::enter_with_mouse(true)
+    }
+
+    /// Enters raw mode and the alternate screen, optionally enabling mouse capture.
+    pub fn enter_with_mouse(mouse_enabled: bool) -> io::Result<Self> {
         install_panic_restore_hook();
         enable_raw_mode()?;
 
         let mut stdout = io::stdout();
         if let Err(err) = execute!(stdout, EnterAlternateScreen) {
             let _ = disable_raw_mode();
+            return Err(err);
+        }
+
+        if mouse_enabled && let Err(err) = execute!(stdout, EnableMouseCapture) {
+            let _ = restore_terminal_state();
             return Err(err);
         }
 

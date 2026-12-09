@@ -177,7 +177,7 @@ impl DashboardLayout {
 }
 
 /// Computes the visible index window `(range, adjusted_selection)` for a scrollable list.
-fn visible_list_window(
+pub(crate) fn visible_list_window(
     total: usize,
     selected: Option<usize>,
     viewport_rows: usize,
@@ -938,6 +938,37 @@ fn format_duration_ms(duration_ms: Option<u64>) -> String {
     let mins = total_secs / 60;
     let secs = total_secs % 60;
     format!("{mins:02}:{secs:02}")
+}
+
+/// Computes the exact progress bar [`Rect`] inside `playback_bar` when the 3-row layout fits.
+pub fn progress_bar_rect(playback_bar: Rect, np: &NowPlayingInfo) -> Option<Rect> {
+    let block = Block::default().borders(Borders::ALL).title("Now Playing");
+    let inner = block.inner(playback_bar);
+    if inner.height < 3 || inner.width == 0 {
+        return None;
+    }
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+
+    let elapsed_width = (np.elapsed_label.len() as u16).saturating_add(1);
+    let total_width = (np.total_label.len() as u16).saturating_add(1);
+    let progress_cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Length(elapsed_width),
+            Constraint::Min(4),
+            Constraint::Length(total_width),
+        ])
+        .split(rows[1]);
+
+    Some(progress_cols[1])
 }
 
 fn render_playback_bar(frame: &mut Frame, area: Rect, state: &TuiState, np: &NowPlayingInfo) {

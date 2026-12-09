@@ -38,6 +38,15 @@ impl ListCursor {
         self.selected = self.index(len);
     }
 
+    /// Moves selection directly to `index` (clamped to `len`).
+    pub fn select(&mut self, index: usize, len: usize) {
+        if len == 0 {
+            self.selected = 0;
+        } else {
+            self.selected = index.min(len - 1);
+        }
+    }
+
     /// Moves selection down by one item (clamped at the end).
     pub fn next(&mut self, len: usize) {
         if len > 0 {
@@ -176,6 +185,14 @@ impl LibraryBrowser {
         let len = self.section_len(section);
         if let Some(cursor) = self.cursor_mut(section) {
             cursor.previous(len);
+        }
+    }
+
+    /// Selects a specific row `index` in `section`.
+    pub fn select_index(&mut self, section: NavSection, index: usize) {
+        let len = self.section_len(section);
+        if let Some(cursor) = self.cursor_mut(section) {
+            cursor.select(index, len);
         }
     }
 

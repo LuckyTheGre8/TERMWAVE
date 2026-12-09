@@ -531,6 +531,27 @@ pub struct ConfigLoadReport {
     pub status: ConfigLoadStatus,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Terminal UI interaction preferences.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TuiConfig {
+    /// Whether optional mouse click-to-seek and scroll navigation are enabled.
+    #[serde(default = "default_true")]
+    pub mouse_enabled: bool,
+}
+
+impl Default for TuiConfig {
+    fn default() -> Self {
+        Self {
+            mouse_enabled: true,
+        }
+    }
+}
+
 /// Top-level Termwave application configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -540,6 +561,9 @@ pub struct AppConfig {
     pub config_version: u32,
     /// Terminal UI theme and color settings.
     pub theme: ThemeConfig,
+    /// Terminal UI interaction settings.
+    #[serde(default)]
+    pub tui: TuiConfig,
     /// Customizable global keyboard shortcuts.
     pub keybindings: KeybindingsConfig,
     /// Playback defaults.
@@ -555,6 +579,7 @@ impl Default for AppConfig {
         Self {
             config_version: CURRENT_CONFIG_VERSION,
             theme: ThemeConfig::default(),
+            tui: TuiConfig::default(),
             keybindings: KeybindingsConfig::default(),
             playback: PlaybackConfig::default(),
             library: LibraryConfig::default(),

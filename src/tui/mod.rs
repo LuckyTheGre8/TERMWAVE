@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyEvent};
+use crossterm::event::{self, Event, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Frame;
 use ratatui::backend::Backend;
 use thiserror::Error;
@@ -102,6 +102,8 @@ pub enum TuiInputEvent {
     Key(KeyEvent),
     /// Terminal resized to `(columns, rows)`.
     Resize(u16, u16),
+    /// Mouse click or scroll event.
+    Mouse(MouseEvent),
     /// Periodic tick for clock/status updates.
     Tick,
 }
@@ -534,7 +536,122 @@ impl TuiState {
                 self.needs_redraw = true;
                 TuiAction::Noop
             }
+            TuiInputEvent::Mouse(mouse) => {
+                let _ = self.handle_mouse_event(mouse);
+                TuiAction::Noop
+            }
             TuiInputEvent::Tick => TuiAction::Noop,
+        }
+    }
+
+    /// Handles a mouse click or scroll event and returns an optional seek target
+    /// when the user clicks inside the playback progress bar.
+    pub fn handle_mouse_event(&mut self, mouse: MouseEvent) -> Option<Duration> {
+        if !self.config.tui.mouse_enabled || self.show_help || self.terminal_size.0 == 0 {
+            return None;
+        }
+
+        let area = ratatui::layout::Rect::new(0, 0, self.terminal_size.0, self.terminal_size.1);
+        let layout = DashboardLayout::compute(area);
+        let col = mouse.column;
+        let row = mouse.row;
+
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(sidebar) = layout.sidebar
+                    && rect_contains(sidebar, col, row)
+                {
+                    self.focus = FocusRegion::Sidebar;
+                    let inner_y = row.saturating_sub(sidebar.y + 1) as usize;
+                    if let Some(section) = NavSection::ALL.get(inner_y).copied() {
+                        self.active_section = section;
+                        self.sync_queue_cursor_to_active_track();
+                    }
+                    self.needs_redraw = true;
+                    return None;
+                }
+
+                if rect_contains(layout.playback_bar, col, row) {
+                    self.focus = FocusRegion::PlaybackBar;
+                    self.needs_redraw = true;
+                    let np = self.now_playing();
+                    if let Some(bar) = layout::progress_bar_rect(layout.playback_bar, &np)
+                        && rect_contains(bar, col, row)
+                        && let Some(dur) = self.playback.duration
+                    {
+                        return now_playing::seek_target_from_column(col, bar.x, bar.width, dur);
+                    }
+                    return None;
+                }
+
+                if rect_contains(layout.main_content, col, row) {
+                    self.focus = FocusRegion::MainContent;
+                    let inner_y = row.saturating_sub(layout.main_content.y + 1) as usize;
+                    self.select_visible_row(inner_y, layout.main_content.height.saturating_sub(2));
+                    self.needs_redraw = true;
+                    return None;
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                if let Some(sidebar) = layout.sidebar
+                    && rect_contains(sidebar, col, row)
+                {
+                    self.active_section = self.active_section.previous();
+                    self.sync_queue_cursor_to_active_track();
+                    self.needs_redraw = true;
+                } else if rect_contains(layout.main_content, col, row) {
+                    self.navigate_list(NavDirection::Up);
+                    self.needs_redraw = true;
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if let Some(sidebar) = layout.sidebar
+                    && rect_contains(sidebar, col, row)
+                {
+                    self.active_section = self.active_section.next();
+                    self.sync_queue_cursor_to_active_track();
+                    self.needs_redraw = true;
+                } else if rect_contains(layout.main_content, col, row) {
+                    self.navigate_list(NavDirection::Down);
+                    self.needs_redraw = true;
+                }
+            }
+            _ => {}
+        }
+
+        None
+    }
+
+    fn select_visible_row(&mut self, visible_row: usize, viewport_height: u16) {
+        let viewport = usize::from(viewport_height).max(1);
+        match self.active_section {
+            NavSection::Queue => {
+                let len = self.queue.len();
+                let selected = (len > 0).then(|| self.queue_cursor.index(len));
+                let (window, _) = layout::visible_list_window(len, selected, viewport);
+                let target = window.start + visible_row;
+                if target < len {
+                    self.queue_cursor.select(target, len);
+                }
+            }
+            NavSection::Search => {
+                let len = self.search.len();
+                let selected = self.search.selected_index();
+                let (window, _) = layout::visible_list_window(len, selected, viewport);
+                let target = window.start + visible_row;
+                if target < len {
+                    self.search.select_index(target);
+                }
+            }
+            section => {
+                let len = self.library.section_len(section);
+                let selected = self.library.selected_index(section);
+                let (window, _) = layout::visible_list_window(len, selected, viewport);
+                let target = window.start + visible_row;
+                if target < len {
+                    self.library.select_index(section, target);
+                }
+            }
         }
     }
 
@@ -747,7 +864,8 @@ pub fn run_tui_with_controller(
     if let Ok(db) = LibraryDatabase::open(&db_path) {
         let _ = initial_state.refresh_library(&db);
     }
-    let mut terminal = TuiTerminal::enter()?;
+    let mouse_enabled = initial_state.config.tui.mouse_enabled;
+    let mut terminal = TuiTerminal::enter_with_mouse(mouse_enabled)?;
     let result = run_tui_loop_with_state_and_db(
         &mut terminal,
         &controller,
@@ -942,6 +1060,11 @@ fn run_tui_loop_with_state_and_db<B: Backend>(
                 Event::Resize(cols, rows) => {
                     state.handle_event(TuiInputEvent::Resize(cols, rows));
                 }
+                Event::Mouse(mouse) => {
+                    if let Some(seek_target) = state.handle_mouse_event(mouse) {
+                        let _ = controller.seek(seek_target);
+                    }
+                }
                 _ => {}
             }
         }
@@ -971,6 +1094,13 @@ fn run_tui_loop_with_state_and_db<B: Backend>(
 /// Renders the Termwave dashboard layout into `frame`.
 pub fn render_frame(frame: &mut Frame, state: &TuiState) {
     render_dashboard(frame, state);
+}
+
+fn rect_contains(rect: ratatui::layout::Rect, col: u16, row: u16) -> bool {
+    col >= rect.x
+        && col < rect.x.saturating_add(rect.width)
+        && row >= rect.y
+        && row < rect.y.saturating_add(rect.height)
 }
 
 #[cfg(test)]
@@ -1817,5 +1947,53 @@ mod tests {
         assert_eq!(reloaded.playback.equalizer.preset, EqualizerPreset::Custom);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn mouse_click_routes_sidebar_seek_and_respects_disabled_setting() {
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+
+        let mut state = TuiState {
+            terminal_size: (100, 30),
+            ..TuiState::default()
+        };
+        state.playback.duration = Some(Duration::from_secs(100));
+
+        let area = Rect::new(0, 0, 100, 30);
+        let layout = DashboardLayout::compute(area);
+        let sidebar = layout.sidebar.expect("wide layout has sidebar");
+        // Click 2nd item ("Library") inside sidebar
+        let seek_none = state.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: sidebar.x + 2,
+            row: sidebar.y + 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(seek_none, None);
+        assert_eq!(state.focus, FocusRegion::Sidebar);
+        assert_eq!(state.active_section, NavSection::Library);
+
+        // Click midpoint of progress bar -> ~50s seek target
+        let np = state.now_playing();
+        let bar = layout::progress_bar_rect(layout.playback_bar, &np).unwrap();
+        let target = state
+            .handle_mouse_event(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: bar.x + bar.width / 2,
+                row: bar.y,
+                modifiers: KeyModifiers::NONE,
+            })
+            .expect("progress bar click should produce seek target");
+        assert!(target >= Duration::from_secs(45) && target <= Duration::from_secs(55));
+
+        // Disabled mouse setting suppresses all mouse events
+        state.config.tui.mouse_enabled = false;
+        let suppressed = state.handle_mouse_event(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: bar.x + bar.width / 2,
+            row: bar.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(suppressed, None);
     }
 }
