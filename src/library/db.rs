@@ -136,6 +136,28 @@ const MIGRATIONS: &[Migration] = &[
             ON playback_history(track_id);
     ",
     },
+    Migration {
+        version: 5,
+        name: "create_playlists_tables",
+        sql: "
+        CREATE TABLE IF NOT EXISTS playlists (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS playlist_tracks (
+            playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+            track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            PRIMARY KEY (playlist_id, position)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_playlist_tracks_track_id
+            ON playlist_tracks(track_id);
+    ",
+    },
 ];
 
 /// Stored artist row.
@@ -242,6 +264,32 @@ pub struct TrackRecord {
     pub date_added: i64,
     /// Last modified Unix timestamp (seconds).
     pub last_modified: Option<i64>,
+}
+
+/// Stored playlist row from the `playlists` table with its track count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistRecord {
+    /// Database primary key.
+    pub id: i64,
+    /// Unique playlist name (case-insensitive).
+    pub name: String,
+    /// Unix timestamp (seconds) when the playlist was created.
+    pub created_at: i64,
+    /// Unix timestamp (seconds) when the playlist was last updated.
+    pub updated_at: i64,
+    /// Number of tracks currently in this playlist.
+    pub track_count: usize,
+}
+
+/// Ordered track entry belonging to a persisted playlist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistTrackRecord {
+    /// Parent playlist ID.
+    pub playlist_id: i64,
+    /// Zero-based position of the track within the playlist.
+    pub position: usize,
+    /// Associated track metadata record.
+    pub track: TrackRecord,
 }
 
 /// SQLite database access layer for the persistent music library.
@@ -483,9 +531,148 @@ impl LibraryDatabase {
         Ok(count.max(0) as usize)
     }
 
+    /// Creates a new named playlist, rejecting empty or case-insensitively duplicate names.
+    pub fn create_playlist(&self, name: &str) -> Result<PlaylistRecord, LibraryError> {
+        let trimmed = normalize_playlist_name(name)?;
+        let now = unix_timestamp_secs();
+        self.conn.execute(
+            "INSERT INTO playlists (name, created_at, updated_at) VALUES (?1, ?2, ?3)",
+            params![trimmed, now, now],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.get_playlist(id)?
+            .ok_or_else(|| LibraryError::Unavailable("inserted playlist missing".to_string()))
+    }
+
+    /// Renames an existing playlist, returning `Ok(None)` if `playlist_id` does not exist.
+    pub fn rename_playlist(
+        &self,
+        playlist_id: i64,
+        new_name: &str,
+    ) -> Result<Option<PlaylistRecord>, LibraryError> {
+        let trimmed = normalize_playlist_name(new_name)?;
+        let now = unix_timestamp_secs();
+        let affected = self.conn.execute(
+            "UPDATE playlists SET name = ?1, updated_at = ?2 WHERE id = ?3",
+            params![trimmed, now, playlist_id],
+        )?;
+        if affected == 0 {
+            return Ok(None);
+        }
+        self.get_playlist(playlist_id)
+    }
+
+    /// Deletes a playlist by ID, returning `true` if a row was removed.
+    pub fn delete_playlist(&self, playlist_id: i64) -> Result<bool, LibraryError> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM playlists WHERE id = ?1", params![playlist_id])?;
+        Ok(affected > 0)
+    }
+
+    /// Fetches a playlist by ID along with its current track count.
+    pub fn get_playlist(&self, playlist_id: i64) -> Result<Option<PlaylistRecord>, LibraryError> {
+        self.conn
+            .query_row(
+                "SELECT p.id, p.name, p.created_at, p.updated_at, COUNT(pt.track_id) AS track_count
+                 FROM playlists p
+                 LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+                 WHERE p.id = ?1
+                 GROUP BY p.id",
+                params![playlist_id],
+                row_to_playlist_record,
+            )
+            .optional()
+            .map_err(LibraryError::from)
+    }
+
+    /// Fetches a playlist by name (case-insensitive) along with its current track count.
+    pub fn get_playlist_by_name(&self, name: &str) -> Result<Option<PlaylistRecord>, LibraryError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        self.conn
+            .query_row(
+                "SELECT p.id, p.name, p.created_at, p.updated_at, COUNT(pt.track_id) AS track_count
+                 FROM playlists p
+                 LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+                 WHERE p.name = ?1 COLLATE NOCASE
+                 GROUP BY p.id",
+                params![trimmed],
+                row_to_playlist_record,
+            )
+            .optional()
+            .map_err(LibraryError::from)
+    }
+
+    /// Lists all persisted playlists ordered alphabetically (case-insensitive).
+    pub fn list_playlists(&self) -> Result<Vec<PlaylistRecord>, LibraryError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id, p.name, p.created_at, p.updated_at, COUNT(pt.track_id) AS track_count
+             FROM playlists p
+             LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
+             GROUP BY p.id
+             ORDER BY p.name COLLATE NOCASE ASC, p.id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_playlist_record)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(LibraryError::from)
+    }
+
+    /// Returns all tracks belonging to `playlist_id` ordered by ascending `position`.
+    pub fn get_playlist_tracks(
+        &self,
+        playlist_id: i64,
+    ) -> Result<Vec<PlaylistTrackRecord>, LibraryError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id, t.source_path, t.title, t.artist, t.album, t.album_artist,
+                    t.artist_id, t.album_id, t.genre, t.duration_ms, t.codec,
+                    t.sample_rate, t.bit_depth, t.channels, t.file_size,
+                    t.track_number, t.disc_number, t.date_added, t.last_modified,
+                    pt.position
+             FROM playlist_tracks pt
+             INNER JOIN tracks t ON t.id = pt.track_id
+             WHERE pt.playlist_id = ?1
+             ORDER BY pt.position ASC",
+        )?;
+        let rows = stmt.query_map(params![playlist_id], |row| {
+            let track = row_to_track_record(row)?;
+            let position: i64 = row.get(19)?;
+            Ok(PlaylistTrackRecord {
+                playlist_id,
+                position: position.max(0) as usize,
+                track,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(LibraryError::from)
+    }
+
     pub(crate) fn conn(&self) -> &Connection {
         &self.conn
     }
+}
+
+fn normalize_playlist_name(name: &str) -> Result<&str, LibraryError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(LibraryError::Unavailable(
+            "playlist name cannot be empty".to_string(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+fn row_to_playlist_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlaylistRecord> {
+    let track_count: i64 = row.get(4)?;
+    Ok(PlaylistRecord {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        created_at: row.get(2)?,
+        updated_at: row.get(3)?,
+        track_count: track_count.max(0) as usize,
+    })
 }
 
 pub(crate) fn upsert_artist_conn(
@@ -748,11 +935,11 @@ mod tests {
     #[test]
     fn opens_in_memory_and_runs_idempotent_migrations() {
         let mut db = LibraryDatabase::open_in_memory().expect("open in-memory db");
-        assert_eq!(db.schema_version().unwrap(), 4);
+        assert_eq!(db.schema_version().unwrap(), 5);
 
         // Re-running migrations should be a safe no-op
         db.run_migrations().expect("idempotent migrations");
-        assert_eq!(db.schema_version().unwrap(), 4);
+        assert_eq!(db.schema_version().unwrap(), 5);
     }
 
     #[test]
@@ -763,7 +950,7 @@ mod tests {
 
         {
             let db = LibraryDatabase::open(&db_path).expect("create persistent db");
-            assert_eq!(db.schema_version().unwrap(), 4);
+            assert_eq!(db.schema_version().unwrap(), 5);
             let artist = db.upsert_artist("Miles Davis").unwrap();
             let album = db
                 .upsert_album("Kind of Blue", Some(artist.id), Some(1959), Some("cover_1"))
@@ -876,5 +1063,204 @@ mod tests {
             .upsert_album("Orphan", Some(999_999), None, None)
             .unwrap_err();
         assert!(matches!(err, LibraryError::Database(_)));
+    }
+
+    #[test]
+    fn playlist_crud_and_case_insensitive_uniqueness() {
+        let db = LibraryDatabase::open_in_memory().unwrap();
+
+        assert!(matches!(
+            db.create_playlist("   "),
+            Err(LibraryError::Unavailable(_))
+        ));
+
+        let created = db.create_playlist("  Late Night Jazz  ").unwrap();
+        assert_eq!(created.name, "Late Night Jazz");
+        assert_eq!(created.track_count, 0);
+
+        let dup_err = db.create_playlist("late night jazz").unwrap_err();
+        assert!(matches!(dup_err, LibraryError::Database(_)));
+
+        let second = db.create_playlist("Ambient Focus").unwrap();
+        let listed = db.list_playlists().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].name, "Ambient Focus");
+        assert_eq!(listed[1].name, "Late Night Jazz");
+
+        let found = db
+            .get_playlist_by_name("LATE NIGHT JAZZ")
+            .unwrap()
+            .expect("lookup by name");
+        assert_eq!(found.id, created.id);
+
+        let renamed = db
+            .rename_playlist(created.id, "Midnight Vinyl")
+            .unwrap()
+            .expect("renamed playlist");
+        assert_eq!(renamed.name, "Midnight Vinyl");
+        assert!(db.rename_playlist(999_999, "Ghost").unwrap().is_none());
+
+        assert!(db.delete_playlist(second.id).unwrap());
+        assert!(!db.delete_playlist(second.id).unwrap());
+        assert_eq!(db.list_playlists().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn playlist_tracks_query_returns_ordered_records_and_cascades_on_delete() {
+        let db = LibraryDatabase::open_in_memory().unwrap();
+        let playlist = db.create_playlist("Mix").unwrap();
+
+        let track_a = db
+            .upsert_track(&NewTrackRecord {
+                source_path: "/music/a.flac".to_string(),
+                title: Some("Track A".to_string()),
+                artist: None,
+                album: None,
+                album_artist: None,
+                artist_id: None,
+                album_id: None,
+                genre: None,
+                duration_ms: Some(120_000),
+                codec: "FLAC".to_string(),
+                sample_rate: Some(44_100),
+                bit_depth: Some(16),
+                channels: Some(2),
+                file_size: 1024,
+                track_number: Some(1),
+                disc_number: Some(1),
+                last_modified: Some(100),
+            })
+            .unwrap();
+        let track_b = db
+            .upsert_track(&NewTrackRecord {
+                source_path: "/music/b.flac".to_string(),
+                title: Some("Track B".to_string()),
+                artist: None,
+                album: None,
+                album_artist: None,
+                artist_id: None,
+                album_id: None,
+                genre: None,
+                duration_ms: Some(180_000),
+                codec: "FLAC".to_string(),
+                sample_rate: Some(48_000),
+                bit_depth: Some(24),
+                channels: Some(2),
+                file_size: 2048,
+                track_number: Some(2),
+                disc_number: Some(1),
+                last_modified: Some(100),
+            })
+            .unwrap();
+
+        db.conn()
+            .execute(
+                "INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES (?1, ?2, ?3)",
+                params![playlist.id, track_b.id, 1_i64],
+            )
+            .unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES (?1, ?2, ?3)",
+                params![playlist.id, track_a.id, 0_i64],
+            )
+            .unwrap();
+
+        let refreshed = db.get_playlist(playlist.id).unwrap().unwrap();
+        assert_eq!(refreshed.track_count, 2);
+
+        let tracks = db.get_playlist_tracks(playlist.id).unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].position, 0);
+        assert_eq!(tracks[0].track.id, track_a.id);
+        assert_eq!(tracks[1].position, 1);
+        assert_eq!(tracks[1].track.id, track_b.id);
+
+        // Deleting a track cascades out of playlist_tracks.
+        assert!(db.delete_track_by_path("/music/a.flac").unwrap());
+        let after_track_delete = db.get_playlist_tracks(playlist.id).unwrap();
+        assert_eq!(after_track_delete.len(), 1);
+        assert_eq!(after_track_delete[0].track.id, track_b.id);
+
+        // Deleting the playlist cascades remaining playlist_tracks rows.
+        assert!(db.delete_playlist(playlist.id).unwrap());
+        let remaining_rows: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM playlist_tracks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining_rows, 0);
+    }
+
+    #[test]
+    fn migrates_v4_database_to_v5_without_data_loss() {
+        let temp_dir = std::env::temp_dir().join("termwave_phase69_v4_upgrade_test");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("library.sqlite");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at INTEGER NOT NULL
+                );",
+            )
+            .unwrap();
+            for migration in MIGRATIONS.iter().filter(|m| m.version <= 4) {
+                conn.execute_batch(migration.sql).unwrap();
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    params![migration.version, migration.name, 100_i64],
+                )
+                .unwrap();
+            }
+
+            conn.execute(
+                "INSERT INTO tracks (
+                    source_path, title, codec, file_size, date_added
+                ) VALUES ('/music/legacy.flac', 'Legacy Track', 'FLAC', 4096, 100)",
+                [],
+            )
+            .unwrap();
+            let track_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO favorites (track_id, date_added) VALUES (?1, 101)",
+                params![track_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO playback_history (track_id, played_at, playback_duration_ms)
+                 VALUES (?1, 102, 5000)",
+                params![track_id],
+            )
+            .unwrap();
+        }
+
+        {
+            let db = LibraryDatabase::open(&db_path).expect("upgrade v4 db to v5");
+            assert_eq!(db.schema_version().unwrap(), 5);
+            assert_eq!(db.count_tracks().unwrap(), 1);
+            let tracks = db.list_tracks().unwrap();
+            assert_eq!(tracks[0].title.as_deref(), Some("Legacy Track"));
+
+            let fav_count: i64 = db
+                .conn()
+                .query_row("SELECT COUNT(*) FROM favorites", [], |r| r.get(0))
+                .unwrap();
+            let history_count: i64 = db
+                .conn()
+                .query_row("SELECT COUNT(*) FROM playback_history", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(fav_count, 1);
+            assert_eq!(history_count, 1);
+
+            let playlist = db.create_playlist("Upgraded Playlist").unwrap();
+            assert_eq!(playlist.name, "Upgraded Playlist");
+        }
+
+        let _ = fs::remove_dir_all(&temp_dir);
     }
 }

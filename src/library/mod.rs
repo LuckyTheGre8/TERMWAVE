@@ -16,7 +16,10 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
-pub use db::{AlbumRecord, ArtistRecord, LibraryDatabase, NewTrackRecord, TrackRecord};
+pub use db::{
+    AlbumRecord, ArtistRecord, LibraryDatabase, NewTrackRecord, PlaylistRecord,
+    PlaylistTrackRecord, TrackRecord,
+};
 pub use favorites::FavoriteTrack;
 pub use history::{
     DEFAULT_HISTORY_BATCH_SIZE, DEFAULT_MIN_HISTORY_DURATION, HistoryPolicy, HistoryRecorder,
