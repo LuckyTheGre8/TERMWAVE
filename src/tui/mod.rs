@@ -25,8 +25,9 @@ use ratatui::backend::Backend;
 use thiserror::Error;
 
 use crate::audio::{
-    AudioError, AudioSampleTap, MAX_PREAMP_DB, MIN_PREAMP_DB, PlaybackController, PlaybackSnapshot,
-    PlaybackState, QueueSnapshot, ReplayGainMode, SpectrumAnalyzer,
+    AudioError, AudioSampleTap, EQ_BAND_COUNT, EqualizerConfig, MAX_EQ_GAIN_DB, MAX_PREAMP_DB,
+    MIN_EQ_GAIN_DB, MIN_PREAMP_DB, PlaybackController, PlaybackSnapshot, PlaybackState,
+    QueueSnapshot, ReplayGainMode, SpectrumAnalyzer,
 };
 use crate::config::{AppConfig, ConfigError, ThemeConfig};
 use crate::library::{LibraryDatabase, LibraryError};
@@ -148,6 +149,8 @@ pub struct TuiState {
     pub visualizer_bands: Vec<f32>,
     /// Selection cursor for the Queue section.
     queue_cursor: ListCursor,
+    /// Focused band index (`0..EQ_BAND_COUNT`) in the Settings equalizer editor.
+    pub selected_eq_band: usize,
     /// Optional status text describing an active or completed background library scan.
     pub scan_status: Option<String>,
     /// Optional filesystem path where TUI preference changes are persisted.
@@ -187,6 +190,7 @@ impl TuiState {
             visualizer: SpectrumAnalyzer::new(vis_cfg.fft_size, vis_cfg.band_count),
             visualizer_bands: vec![0.0; vis_cfg.band_count],
             queue_cursor: ListCursor::default(),
+            selected_eq_band: 0,
             scan_status: None,
             config_path: None,
         }
@@ -223,6 +227,52 @@ impl TuiState {
         self.needs_redraw = true;
         if let Err(err) = self.persist_config() {
             tracing::warn!(error = %err, "failed to persist ReplayGain preamp");
+        }
+    }
+
+    /// Toggles the 10-band equalizer enabled/disabled and persists config.
+    pub fn toggle_equalizer_enabled(&mut self) {
+        self.config.playback.equalizer.enabled = !self.config.playback.equalizer.enabled;
+        self.needs_redraw = true;
+        if let Err(err) = self.persist_config() {
+            tracing::warn!(error = %err, "failed to persist equalizer enabled flag");
+        }
+    }
+
+    /// Cycles the active equalizer preset while preserving enabled state and persists config.
+    pub fn cycle_equalizer_preset(&mut self) {
+        let next = self.config.playback.equalizer.preset.next();
+        self.config.playback.equalizer =
+            EqualizerConfig::from_preset(next, self.config.playback.equalizer.enabled);
+        self.needs_redraw = true;
+        if let Err(err) = self.persist_config() {
+            tracing::warn!(error = %err, "failed to persist equalizer preset");
+        }
+    }
+
+    /// Moves equalizer band focus (`0..EQ_BAND_COUNT`).
+    pub fn select_eq_band(&mut self, delta: isize) {
+        let count = EQ_BAND_COUNT as isize;
+        let next = (self.selected_eq_band as isize + delta).rem_euclid(count);
+        self.selected_eq_band = next as usize;
+        self.needs_redraw = true;
+    }
+
+    /// Steps the focused equalizer band gain (`-12.0..=+12.0 dB`) and persists config.
+    pub fn step_selected_eq_band(&mut self, delta_db: f32) {
+        let current = self.config.playback.equalizer.band_gains_db[self.selected_eq_band];
+        let next = ((current + delta_db).clamp(MIN_EQ_GAIN_DB, MAX_EQ_GAIN_DB) * 2.0).round() / 2.0;
+        if self
+            .config
+            .playback
+            .equalizer
+            .set_band_gain(self.selected_eq_band, next)
+            .is_ok()
+        {
+            self.needs_redraw = true;
+            if let Err(err) = self.persist_config() {
+                tracing::warn!(error = %err, "failed to persist equalizer band gain");
+            }
         }
     }
 
@@ -404,6 +454,13 @@ impl TuiState {
             | TuiAction::ReplayGainPreampUp => controller
                 .set_replay_gain_config(self.config.playback.replay_gain)
                 .map(|_| ()),
+            TuiAction::ToggleEqualizer
+            | TuiAction::CycleEqualizerPreset
+            | TuiAction::EqualizerBandDown
+            | TuiAction::EqualizerBandUp => controller
+                .set_equalizer_config(self.config.playback.equalizer)
+                .map(|_| ()),
+            TuiAction::EqualizerPrevBand | TuiAction::EqualizerNextBand => Ok(()),
             TuiAction::QueueMoveUp => {
                 self.move_selected_queue_entry(controller, QueueMoveDirection::Up)
             }
@@ -580,6 +637,12 @@ impl TuiState {
             TuiAction::ToggleReplayGainClipGuard => self.toggle_replay_gain_clip_guard(),
             TuiAction::ReplayGainPreampDown => self.step_replay_gain_preamp(-0.5),
             TuiAction::ReplayGainPreampUp => self.step_replay_gain_preamp(0.5),
+            TuiAction::ToggleEqualizer => self.toggle_equalizer_enabled(),
+            TuiAction::CycleEqualizerPreset => self.cycle_equalizer_preset(),
+            TuiAction::EqualizerPrevBand => self.select_eq_band(-1),
+            TuiAction::EqualizerNextBand => self.select_eq_band(1),
+            TuiAction::EqualizerBandDown => self.step_selected_eq_band(-1.0),
+            TuiAction::EqualizerBandUp => self.step_selected_eq_band(1.0),
             TuiAction::SelectOrPlay => {
                 if self.active_section == NavSection::Settings
                     && self.focus == FocusRegion::MainContent
@@ -1684,6 +1747,74 @@ mod tests {
         assert_eq!(reloaded.playback.replay_gain.mode, ReplayGainMode::Track);
         assert!(!reloaded.playback.replay_gain.prevent_clipping);
         assert!((reloaded.playback.replay_gain.preamp_db - 0.5).abs() < f32::EPSILON);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn interactive_equalizer_controls_update_controller_ui_and_persist() {
+        use crate::audio::EqualizerPreset;
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "termwave_tui_eq_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg_path = temp_dir.join("config.toml");
+
+        let controller = PlaybackController::new();
+        let mut state = TuiState::new().with_config_path(&cfg_path);
+        assert!(state.config.playback.equalizer.is_neutral());
+        state.active_section = NavSection::Settings;
+
+        let a_toggle = state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Char('e'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(a_toggle, TuiAction::ToggleEqualizer);
+        state
+            .dispatch_controller_action(a_toggle, &controller)
+            .unwrap();
+        assert!(controller.equalizer_config().enabled);
+
+        let a_preset = state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Char('x'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(a_preset, TuiAction::CycleEqualizerPreset);
+        state
+            .dispatch_controller_action(a_preset, &controller)
+            .unwrap();
+        assert_eq!(controller.equalizer_config().preset, EqualizerPreset::Rock);
+
+        let a_next = state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Char('.'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(a_next, TuiAction::EqualizerNextBand);
+        assert_eq!(state.selected_eq_band, 1);
+
+        let a_up = state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Char('>'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(a_up, TuiAction::EqualizerBandUp);
+        state.dispatch_controller_action(a_up, &controller).unwrap();
+        assert_eq!(
+            controller.equalizer_config().preset,
+            EqualizerPreset::Custom
+        );
+
+        let rendered = render_to_string(120, 30, &state);
+        assert!(rendered.contains("Equalizer:"));
+        assert!(rendered.contains("Enabled"));
+        assert!(rendered.contains("Custom"));
+
+        let reloaded = AppConfig::load(&cfg_path).expect("reload EQ config");
+        assert!(reloaded.playback.equalizer.enabled);
+        assert_eq!(reloaded.playback.equalizer.preset, EqualizerPreset::Custom);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

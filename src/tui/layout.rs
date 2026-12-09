@@ -761,6 +761,41 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState, np: &Now
                     ),
                 ]),
                 Line::from(vec![
+                    Span::styled("Equalizer:      ", Style::default().fg(state.theme.muted)),
+                    Span::styled(
+                        format!(
+                            "{}  |  Preset: {}  |  Band {}: {} ({:+.1} dB)  [e / x / , . / < >]",
+                            if state.config.playback.equalizer.enabled {
+                                "Enabled"
+                            } else {
+                                "Disabled"
+                            },
+                            state.config.playback.equalizer.preset,
+                            state.selected_eq_band + 1,
+                            crate::audio::EQ_BAND_LABELS[state.selected_eq_band],
+                            state.config.playback.equalizer.band_gains_db[state.selected_eq_band],
+                        ),
+                        Style::default().fg(state.theme.text),
+                    ),
+                ]),
+                Line::from(
+                    crate::audio::EQ_BAND_LABELS
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, label)| {
+                            let gain = state.config.playback.equalizer.band_gains_db[idx];
+                            let style = if idx == state.selected_eq_band {
+                                Style::default()
+                                    .fg(state.theme.accent)
+                                    .add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default().fg(state.theme.muted)
+                            };
+                            Span::styled(format!("[{label}:{gain:+.0}] "), style)
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                Line::from(vec![
                     Span::styled("Shortcuts:      ", Style::default().fg(state.theme.muted)),
                     Span::styled(
                         format!(

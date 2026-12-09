@@ -133,6 +133,18 @@ pub enum TuiAction {
     ReplayGainPreampDown,
     /// Increase ReplayGain preamp by 0.5 dB (`}`).
     ReplayGainPreampUp,
+    /// Toggle 10-band equalizer enabled/disabled (`e`).
+    ToggleEqualizer,
+    /// Cycle equalizer preset (`x`).
+    CycleEqualizerPreset,
+    /// Select previous equalizer frequency band (`,`).
+    EqualizerPrevBand,
+    /// Select next equalizer frequency band (`.`).
+    EqualizerNextBand,
+    /// Decrease selected equalizer band gain by 1.0 dB (`<`).
+    EqualizerBandDown,
+    /// Increase selected equalizer band gain by 1.0 dB (`>`).
+    EqualizerBandUp,
     /// Key had no bound action in the current context.
     Noop,
 }
@@ -214,6 +226,11 @@ pub const DOCUMENTED_SHORTCUTS: &[ShortcutDoc] = &[
         key: "y / v / { }",
         scope: "Global",
         description: "ReplayGain mode / clip guard / preamp",
+    },
+    ShortcutDoc {
+        key: "e / x / , . / < >",
+        scope: "Global",
+        description: "EQ toggle / preset / band / gain",
     },
     ShortcutDoc {
         key: "Tab",
@@ -393,6 +410,12 @@ pub fn resolve_key_action_with_config(
         KeyCode::Char('v') => return TuiAction::ToggleReplayGainClipGuard,
         KeyCode::Char('{') => return TuiAction::ReplayGainPreampDown,
         KeyCode::Char('}') => return TuiAction::ReplayGainPreampUp,
+        KeyCode::Char('e') | KeyCode::Char('E') => return TuiAction::ToggleEqualizer,
+        KeyCode::Char('x') | KeyCode::Char('X') => return TuiAction::CycleEqualizerPreset,
+        KeyCode::Char(',') => return TuiAction::EqualizerPrevBand,
+        KeyCode::Char('.') => return TuiAction::EqualizerNextBand,
+        KeyCode::Char('<') => return TuiAction::EqualizerBandDown,
+        KeyCode::Char('>') => return TuiAction::EqualizerBandUp,
         _ => {}
     }
 
