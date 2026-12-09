@@ -745,6 +745,22 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState, np: &Now
                     ),
                 ]),
                 Line::from(vec![
+                    Span::styled("ReplayGain:     ", Style::default().fg(state.theme.muted)),
+                    Span::styled(
+                        format!(
+                            "{}  |  Preamp {:+.1} dB  |  Clip Guard: {}  [y / v / {{ }}]",
+                            state.config.playback.replay_gain.mode,
+                            state.config.playback.replay_gain.preamp_db,
+                            if state.config.playback.replay_gain.prevent_clipping {
+                                "On"
+                            } else {
+                                "Off"
+                            }
+                        ),
+                        Style::default().fg(state.theme.text),
+                    ),
+                ]),
+                Line::from(vec![
                     Span::styled("Shortcuts:      ", Style::default().fg(state.theme.muted)),
                     Span::styled(
                         format!(

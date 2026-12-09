@@ -25,8 +25,8 @@ use ratatui::backend::Backend;
 use thiserror::Error;
 
 use crate::audio::{
-    AudioError, AudioSampleTap, PlaybackController, PlaybackSnapshot, PlaybackState, QueueSnapshot,
-    SpectrumAnalyzer,
+    AudioError, AudioSampleTap, MAX_PREAMP_DB, MIN_PREAMP_DB, PlaybackController, PlaybackSnapshot,
+    PlaybackState, QueueSnapshot, ReplayGainMode, SpectrumAnalyzer,
 };
 use crate::config::{AppConfig, ConfigError, ThemeConfig};
 use crate::library::{LibraryDatabase, LibraryError};
@@ -189,6 +189,40 @@ impl TuiState {
             queue_cursor: ListCursor::default(),
             scan_status: None,
             config_path: None,
+        }
+    }
+
+    /// Cycles ReplayGain mode (`Off -> Track -> Album -> Off`) and persists config.
+    pub fn cycle_replay_gain_mode(&mut self) {
+        self.config.playback.replay_gain.mode = match self.config.playback.replay_gain.mode {
+            ReplayGainMode::Off => ReplayGainMode::Track,
+            ReplayGainMode::Track => ReplayGainMode::Album,
+            ReplayGainMode::Album => ReplayGainMode::Off,
+        };
+        self.needs_redraw = true;
+        if let Err(err) = self.persist_config() {
+            tracing::warn!(error = %err, "failed to persist ReplayGain mode");
+        }
+    }
+
+    /// Toggles ReplayGain anti-clipping protection and persists config.
+    pub fn toggle_replay_gain_clip_guard(&mut self) {
+        self.config.playback.replay_gain.prevent_clipping =
+            !self.config.playback.replay_gain.prevent_clipping;
+        self.needs_redraw = true;
+        if let Err(err) = self.persist_config() {
+            tracing::warn!(error = %err, "failed to persist ReplayGain clip guard");
+        }
+    }
+
+    /// Steps ReplayGain preamp gain in dB (`-12.0..=+12.0`) and persists config.
+    pub fn step_replay_gain_preamp(&mut self, delta_db: f32) {
+        let next = (self.config.playback.replay_gain.preamp_db + delta_db)
+            .clamp(MIN_PREAMP_DB, MAX_PREAMP_DB);
+        self.config.playback.replay_gain.preamp_db = (next * 2.0).round() / 2.0;
+        self.needs_redraw = true;
+        if let Err(err) = self.persist_config() {
+            tracing::warn!(error = %err, "failed to persist ReplayGain preamp");
         }
     }
 
@@ -364,6 +398,12 @@ impl TuiState {
                 Some(index) => controller.remove_from_queue(index).map(|_| ()),
                 None => Ok(()),
             },
+            TuiAction::CycleReplayGainMode
+            | TuiAction::ToggleReplayGainClipGuard
+            | TuiAction::ReplayGainPreampDown
+            | TuiAction::ReplayGainPreampUp => controller
+                .set_replay_gain_config(self.config.playback.replay_gain)
+                .map(|_| ()),
             TuiAction::QueueMoveUp => {
                 self.move_selected_queue_entry(controller, QueueMoveDirection::Up)
             }
@@ -536,6 +576,10 @@ impl TuiState {
             TuiAction::CycleTheme => {
                 self.cycle_theme_preset();
             }
+            TuiAction::CycleReplayGainMode => self.cycle_replay_gain_mode(),
+            TuiAction::ToggleReplayGainClipGuard => self.toggle_replay_gain_clip_guard(),
+            TuiAction::ReplayGainPreampDown => self.step_replay_gain_preamp(-0.5),
+            TuiAction::ReplayGainPreampUp => self.step_replay_gain_preamp(0.5),
             TuiAction::SelectOrPlay => {
                 if self.active_section == NavSection::Settings
                     && self.focus == FocusRegion::MainContent
@@ -1590,5 +1634,57 @@ mod tests {
         assert!(header.contains("Scan complete"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interactive_replay_gain_controls_update_controller_ui_and_persist() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "termwave_tui_rg_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg_path = temp_dir.join("config.toml");
+
+        let controller = PlaybackController::new();
+        let mut state = TuiState::new().with_config_path(&cfg_path);
+        state.active_section = NavSection::Settings;
+
+        let a1 = state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(a1, TuiAction::CycleReplayGainMode);
+        state.dispatch_controller_action(a1, &controller).unwrap();
+        assert_eq!(controller.replay_gain_config().mode, ReplayGainMode::Track);
+
+        let a2 = state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(a2, TuiAction::ToggleReplayGainClipGuard);
+        state.dispatch_controller_action(a2, &controller).unwrap();
+        assert!(!controller.replay_gain_config().prevent_clipping);
+
+        let a3 = state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Char('}'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(a3, TuiAction::ReplayGainPreampUp);
+        state.dispatch_controller_action(a3, &controller).unwrap();
+        assert!((controller.replay_gain_config().preamp_db - 0.5).abs() < f32::EPSILON);
+
+        let rendered = render_to_string(120, 30, &state);
+        assert!(rendered.contains("ReplayGain:"));
+        assert!(rendered.contains("Track"));
+        assert!(rendered.contains("+0.5 dB"));
+
+        let reloaded = AppConfig::load(&cfg_path).expect("reload ReplayGain config");
+        assert_eq!(reloaded.playback.replay_gain.mode, ReplayGainMode::Track);
+        assert!(!reloaded.playback.replay_gain.prevent_clipping);
+        assert!((reloaded.playback.replay_gain.preamp_db - 0.5).abs() < f32::EPSILON);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

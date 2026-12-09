@@ -125,6 +125,14 @@ pub enum TuiAction {
     SearchExitInput,
     /// Cycle the active UI theme preset (`t` or Enter in Settings).
     CycleTheme,
+    /// Cycle ReplayGain mode (`Off -> Track -> Album -> Off`) (`y`).
+    CycleReplayGainMode,
+    /// Toggle ReplayGain anti-clipping guard (`v`).
+    ToggleReplayGainClipGuard,
+    /// Decrease ReplayGain preamp by 0.5 dB (`{`).
+    ReplayGainPreampDown,
+    /// Increase ReplayGain preamp by 0.5 dB (`}`).
+    ReplayGainPreampUp,
     /// Key had no bound action in the current context.
     Noop,
 }
@@ -201,6 +209,11 @@ pub const DOCUMENTED_SHORTCUTS: &[ShortcutDoc] = &[
         key: "c",
         scope: "Queue",
         description: "Clear queue (when stopped)",
+    },
+    ShortcutDoc {
+        key: "y / v / { }",
+        scope: "Global",
+        description: "ReplayGain mode / clip guard / preamp",
     },
     ShortcutDoc {
         key: "Tab",
@@ -376,6 +389,10 @@ pub fn resolve_key_action_with_config(
         KeyCode::Char('K') => return TuiAction::QueueMoveUp,
         KeyCode::Char('c') | KeyCode::Char('C') => return TuiAction::QueueClear,
         KeyCode::Char('t') | KeyCode::Char('T') => return TuiAction::CycleTheme,
+        KeyCode::Char('y') | KeyCode::Char('Y') => return TuiAction::CycleReplayGainMode,
+        KeyCode::Char('v') => return TuiAction::ToggleReplayGainClipGuard,
+        KeyCode::Char('{') => return TuiAction::ReplayGainPreampDown,
+        KeyCode::Char('}') => return TuiAction::ReplayGainPreampUp,
         _ => {}
     }
 
