@@ -105,6 +105,8 @@ pub enum TuiAction {
     OpenLibrary,
     /// Toggle favorite status for the selected or active track (`f`).
     ToggleFavorite,
+    /// Trigger a non-blocking library rescan (`u`).
+    RescanLibrary,
     /// Append the selected library track to the playback queue (`a`).
     QueueAddSelected,
     /// Remove the selected entry from the playback queue (`d` / `Delete`).
@@ -174,6 +176,11 @@ pub const DOCUMENTED_SHORTCUTS: &[ShortcutDoc] = &[
         key: "f",
         scope: "Global",
         description: "Toggle Favorite",
+    },
+    ShortcutDoc {
+        key: "u",
+        scope: "Global",
+        description: "Rescan library directories",
     },
     ShortcutDoc {
         key: "a",
@@ -346,6 +353,9 @@ pub fn resolve_key_action_with_config(
         }
         if matches_binding(ch, &keybindings.toggle_favorite) {
             return TuiAction::ToggleFavorite;
+        }
+        if matches_binding(ch, &keybindings.rescan_library) {
+            return TuiAction::RescanLibrary;
         }
         if matches_binding(ch, &keybindings.open_library) && focus != FocusRegion::Sidebar {
             return TuiAction::OpenLibrary;

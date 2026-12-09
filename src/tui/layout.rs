@@ -216,13 +216,19 @@ pub fn render_dashboard(frame: &mut Frame, state: &TuiState) {
 }
 
 fn render_header(frame: &mut Frame, area: Rect, state: &TuiState, np: &NowPlayingInfo) {
+    let scan_suffix = state
+        .scan_status
+        .as_deref()
+        .map(|s| format!("  |  {s}"))
+        .unwrap_or_default();
     let status_text = format!(
-        "v{}  |  {}  |  {}  |  {}x{}",
+        "v{}  |  {}  |  {}  |  {}x{}{}",
         env!("CARGO_PKG_VERSION"),
         state.active_section.label(),
         np.state_label,
         state.terminal_size.0,
-        state.terminal_size.1
+        state.terminal_size.1,
+        scan_suffix
     );
 
     let line = Line::from(vec![

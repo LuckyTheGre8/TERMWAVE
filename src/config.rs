@@ -315,8 +315,14 @@ pub struct KeybindingsConfig {
     pub open_search: String,
     pub open_library: String,
     pub toggle_favorite: String,
+    #[serde(default = "default_rescan_library_key")]
+    pub rescan_library: String,
     pub toggle_help: String,
     pub quit: String,
+}
+
+fn default_rescan_library_key() -> String {
+    "u".into()
 }
 
 impl Default for KeybindingsConfig {
@@ -335,6 +341,7 @@ impl Default for KeybindingsConfig {
             open_search: "/".into(),
             open_library: "l".into(),
             toggle_favorite: "f".into(),
+            rescan_library: default_rescan_library_key(),
             toggle_help: "?".into(),
             quit: "q".into(),
         }
@@ -359,6 +366,7 @@ impl KeybindingsConfig {
             ("open_search", &self.open_search),
             ("open_library", &self.open_library),
             ("toggle_favorite", &self.toggle_favorite),
+            ("rescan_library", &self.rescan_library),
             ("toggle_help", &self.toggle_help),
             ("quit", &self.quit),
         ];

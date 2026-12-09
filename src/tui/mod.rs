@@ -148,6 +148,8 @@ pub struct TuiState {
     pub visualizer_bands: Vec<f32>,
     /// Selection cursor for the Queue section.
     queue_cursor: ListCursor,
+    /// Optional status text describing an active or completed background library scan.
+    pub scan_status: Option<String>,
     /// Optional filesystem path where TUI preference changes are persisted.
     config_path: Option<PathBuf>,
 }
@@ -185,6 +187,7 @@ impl TuiState {
             visualizer: SpectrumAnalyzer::new(vis_cfg.fft_size, vis_cfg.band_count),
             visualizer_bands: vec![0.0; vis_cfg.band_count],
             queue_cursor: ListCursor::default(),
+            scan_status: None,
             config_path: None,
         }
     }
@@ -555,6 +558,7 @@ impl TuiState {
             | TuiAction::QueueMoveUp
             | TuiAction::QueueMoveDown
             | TuiAction::QueueClear
+            | TuiAction::RescanLibrary
             | TuiAction::Noop => {}
         }
     }
@@ -631,14 +635,19 @@ pub fn run_tui_with_controller(
     let _ = controller.set_replay_gain_config(config.playback.replay_gain);
     let _ = controller.set_equalizer_config(config.playback.equalizer);
 
-    let initial_state = TuiState::from_config(config).with_config_path(config_path);
+    let mut initial_state = TuiState::from_config(config).with_config_path(config_path);
+    let db_path = LibraryDatabase::default_path();
+    if let Ok(db) = LibraryDatabase::open(&db_path) {
+        let _ = initial_state.refresh_library(&db);
+    }
     let mut terminal = TuiTerminal::enter()?;
-    let result = run_tui_loop_with_state(
+    let result = run_tui_loop_with_state_and_db(
         &mut terminal,
         &controller,
         shutdown,
         DEFAULT_TICK_RATE,
         initial_state,
+        db_path,
     );
     let restore_res = terminal.restore();
 
@@ -667,12 +676,124 @@ pub fn run_tui_loop_with_controller<B: Backend>(
     run_tui_loop_with_state(terminal, controller, shutdown, tick_rate, TuiState::new())
 }
 
+struct ActiveLibraryScan {
+    handle: crate::library::BackgroundScanHandle,
+    roots: Vec<PathBuf>,
+    db_path: PathBuf,
+    last_discovered: usize,
+}
+
+impl ActiveLibraryScan {
+    fn start(roots: Vec<PathBuf>, verify_headers: bool, db_path: PathBuf) -> Self {
+        let options = crate::library::ScanOptions {
+            verify_headers,
+            ..Default::default()
+        };
+        let handle = crate::library::spawn_directory_scan(roots.clone(), options);
+        Self {
+            handle,
+            roots,
+            db_path,
+            last_discovered: 0,
+        }
+    }
+
+    fn poll_progress(&mut self, state: &mut TuiState) -> bool {
+        let discovered = self.handle.progress().discovered_tracks();
+        if discovered != self.last_discovered || state.scan_status.is_none() {
+            self.last_discovered = discovered;
+            state.scan_status = Some(format!("Scanning ({discovered} tracks)..."));
+            state.needs_redraw = true;
+        }
+        self.handle.is_finished()
+    }
+
+    fn finish(self, state: &mut TuiState) {
+        match self.handle.join() {
+            Ok(summary) if summary.cancelled => {
+                state.scan_status = Some("Scan cancelled".to_string());
+            }
+            Ok(summary) => {
+                match LibraryDatabase::open(&self.db_path).and_then(|mut db| {
+                    let idx = crate::library::index_scan_summary(
+                        &mut db,
+                        &self.roots,
+                        &summary,
+                        &crate::library::IndexOptions::default(),
+                    )?;
+                    state.refresh_library(&db)?;
+                    Ok(idx)
+                }) {
+                    Ok(idx) => {
+                        state.scan_status = Some(format!(
+                            "Scan complete (+{} / {} unchanged)",
+                            idx.added_tracks, idx.unchanged_tracks
+                        ));
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to index background library scan");
+                        state.scan_status = Some("Scan failed (DB error)".to_string());
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "background library scan failed");
+                state.scan_status = Some("Scan failed".to_string());
+            }
+        }
+        state.needs_redraw = true;
+    }
+
+    fn cancel(self) {
+        self.handle.cancel();
+    }
+}
+
+fn start_tui_scan_if_configured(
+    state: &mut TuiState,
+    db_path: &std::path::Path,
+    explicit_request: bool,
+) -> Option<ActiveLibraryScan> {
+    if state.config.library.paths.is_empty() {
+        if explicit_request {
+            state.scan_status = Some("No [library].paths configured".to_string());
+            state.needs_redraw = true;
+        }
+        return None;
+    }
+    state.scan_status = Some("Scanning (0 tracks)...".to_string());
+    state.needs_redraw = true;
+    Some(ActiveLibraryScan::start(
+        state.config.library.paths.clone(),
+        state.config.library.verify_headers,
+        db_path.to_path_buf(),
+    ))
+}
+
 fn run_tui_loop_with_state<B: Backend>(
     terminal: &mut TuiTerminal<B>,
     controller: &PlaybackController,
     shutdown: Arc<AtomicBool>,
     tick_rate: Duration,
+    state: TuiState,
+) -> Result<TuiState, TuiError> {
+    run_tui_loop_with_state_and_db(
+        terminal,
+        controller,
+        shutdown,
+        tick_rate,
+        state,
+        LibraryDatabase::default_path(),
+    )
+}
+
+fn run_tui_loop_with_state_and_db<B: Backend>(
+    terminal: &mut TuiTerminal<B>,
+    controller: &PlaybackController,
+    shutdown: Arc<AtomicBool>,
+    tick_rate: Duration,
     mut state: TuiState,
+    db_path: PathBuf,
 ) -> Result<TuiState, TuiError> {
     let sample_tap = controller.sample_tap();
     sample_tap.set_enabled(state.config.playback.visualizer.enabled);
@@ -681,6 +802,12 @@ fn run_tui_loop_with_state<B: Backend>(
     if let Ok(area) = terminal.inner().size() {
         state.terminal_size = (area.width, area.height);
     }
+
+    let mut active_scan = if state.config.library.scan_on_startup {
+        start_tui_scan_if_configured(&mut state, &db_path, false)
+    } else {
+        None
+    };
 
     let mut last_tick = Instant::now();
 
@@ -698,6 +825,9 @@ fn run_tui_loop_with_state<B: Backend>(
             match event::read()? {
                 Event::Key(key) => {
                     let action = state.handle_event(TuiInputEvent::Key(key));
+                    if action == TuiAction::RescanLibrary && active_scan.is_none() {
+                        active_scan = start_tui_scan_if_configured(&mut state, &db_path, true);
+                    }
                     // Queue/playback rejections are non-fatal: the next tick
                     // re-synchronizes from the controller's authoritative state.
                     let _ = state.dispatch_controller_action(action, controller);
@@ -714,8 +844,18 @@ fn run_tui_loop_with_state<B: Backend>(
             state.sync_playback(controller.snapshot());
             state.sync_queue(controller.queue_snapshot());
             state.update_visualizer(&sample_tap);
+            if let Some(scan) = active_scan.as_mut()
+                && scan.poll_progress(&mut state)
+                && let Some(finished) = active_scan.take()
+            {
+                finished.finish(&mut state);
+            }
             last_tick = Instant::now();
         }
+    }
+
+    if let Some(scan) = active_scan.take() {
+        scan.cancel();
     }
 
     Ok(state)
@@ -1396,5 +1536,59 @@ mod tests {
         assert_eq!(reloaded.theme.preset, ThemePreset::Ocean);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn background_tui_scan_indexes_tracks_and_updates_browser() {
+        let dir = std::env::temp_dir().join(format!(
+            "termwave_tui_bg_scan_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let music_dir = dir.join("music");
+        std::fs::create_dir_all(&music_dir).unwrap();
+        let db_path = dir.join("library.db");
+
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("sine_16bit_44100_stereo.flac");
+        std::fs::copy(&fixture, music_dir.join("bg_track.flac")).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.library.paths = vec![music_dir];
+        let mut state = TuiState::from_config(cfg);
+
+        assert_eq!(
+            state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+                KeyCode::Char('u'),
+                KeyModifiers::NONE
+            ))),
+            TuiAction::RescanLibrary
+        );
+
+        let mut scan = start_tui_scan_if_configured(&mut state, &db_path, true)
+            .expect("scan should start when paths configured");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !scan.poll_progress(&mut state) {
+            assert!(std::time::Instant::now() < deadline, "scan timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        scan.finish(&mut state);
+
+        assert_eq!(state.library.tracks.len(), 1);
+        assert!(
+            state
+                .scan_status
+                .as_deref()
+                .is_some_and(|s| s.contains("Scan complete"))
+        );
+
+        let header = render_to_string(120, 24, &state);
+        assert!(header.contains("Scan complete"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
