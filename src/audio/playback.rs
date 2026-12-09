@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 use rodio::{ChannelCount, Player, SampleRate, Source};
 
+use super::seek::{ReadySeek, SeekCoordinator};
+
 use super::{
     AudioError, AudioFormat, AudioOutput, AudioSampleTap, AudioStreamInfo, DEFAULT_VOLUME_STEP,
     EqualizerConfig, EqualizerPreset, EqualizerProcessor, FlacDecoder, HttpClientConfig,
@@ -267,112 +269,6 @@ struct ControllerInner {
     last_stopped_elapsed: Duration,
     pending_events: VecDeque<PlaybackState>,
     subscribers: Vec<SyncSender<PlaybackSnapshot>>,
-}
-
-#[derive(Default)]
-struct SeekCoordinator {
-    state: Mutex<SeekCoordinatorState>,
-    worker_wake: Condvar,
-}
-
-#[derive(Default)]
-struct SeekCoordinatorState {
-    generation: u64,
-    pending_seek: Option<(u64, Duration)>,
-    ready_seek: Option<ReadySeek>,
-}
-
-struct ReadySeek {
-    generation: u64,
-    landed_position: Duration,
-    rx: Receiver<Vec<f32>>,
-    decoder_done: Arc<AtomicBool>,
-    recycle_tx: Option<SyncSender<Vec<f32>>>,
-}
-
-impl SeekCoordinator {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn request_seek(&self, target: Duration) -> u64 {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.generation = guard.generation.saturating_add(1);
-        let generation = guard.generation;
-        guard.pending_seek = Some((generation, target));
-        guard.ready_seek = None;
-        self.worker_wake.notify_all();
-        generation
-    }
-
-    fn is_superseded(&self, expected_generation: u64) -> bool {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.generation != expected_generation || guard.pending_seek.is_some()
-    }
-
-    fn take_pending_seek(&self) -> Option<(u64, Duration)> {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.pending_seek.take()
-    }
-
-    fn publish_ready_seek(&self, ready: ReadySeek) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.generation == ready.generation && guard.pending_seek.is_none() {
-            guard.ready_seek = Some(ready);
-        }
-    }
-
-    fn take_ready_seek(&self) -> Option<ReadySeek> {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if guard.pending_seek.is_some() {
-            return None;
-        }
-        guard.ready_seek.take()
-    }
-
-    fn has_ready_seek(&self) -> bool {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.pending_seek.is_none() && guard.ready_seek.is_some()
-    }
-
-    fn clear_requests(&self) {
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.generation = guard.generation.saturating_add(1);
-        guard.pending_seek = None;
-        guard.ready_seek = None;
-        self.worker_wake.notify_all();
-    }
-
-    fn wait_while_idle(&self, stop_decoder: &AtomicBool, timeout: Duration) {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !stop_decoder.load(Ordering::Acquire) && guard.pending_seek.is_none() {
-            let _ = self.worker_wake.wait_timeout(guard, timeout);
-        }
-    }
 }
 
 enum TrackNavigationDirection {
@@ -1561,13 +1457,10 @@ impl PlaybackController {
         {
             return None;
         }
-        let still_current = inner.seek_coordinator.as_ref().is_some_and(|coord| {
-            let guard = coord
-                .state
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.generation == ready.generation && guard.pending_seek.is_none()
-        });
+        let still_current = inner
+            .seek_coordinator
+            .as_ref()
+            .is_some_and(|coord| !coord.is_superseded(ready.generation));
         if !still_current {
             return None;
         }
@@ -4235,13 +4128,13 @@ mod tests {
         assert_eq!(landed, Duration::from_secs(12));
         assert_eq!(controller.state(), PlaybackState::Seeking);
         assert_eq!(controller.position(), Duration::from_secs(12));
-        assert!(coord.state.lock().unwrap().pending_seek.is_some());
+        assert!(coord.has_pending_seek());
 
         // Stopping while Seeking clears pending seek request and resets to Stopped
         controller.stop().unwrap();
         assert_eq!(controller.state(), PlaybackState::Stopped);
         assert_eq!(controller.position(), Duration::ZERO);
-        assert!(coord.state.lock().unwrap().pending_seek.is_none());
+        assert!(!coord.has_pending_seek());
 
         // Navigating to next track from Paused transitions cleanly to Loading
         let queue_ctrl = PlaybackController::new();

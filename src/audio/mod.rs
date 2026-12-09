@@ -14,6 +14,7 @@ pub mod output;
 pub mod playback;
 pub mod queue;
 pub mod replay_gain;
+pub(crate) mod seek;
 pub mod source;
 pub mod validation;
 pub mod visualizer;
