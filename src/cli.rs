@@ -3,8 +3,9 @@
 //! Coordinates user-facing CLI parsing via `clap` and delegates execution
 //! without owning audio decoding, playback, or library internals.
 
+use std::fmt::Write as _;
 use std::io::{self, BufRead, IsTerminal};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
@@ -13,7 +14,10 @@ use std::time::Duration;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use crate::audio::{
-    DEFAULT_SEEK_STEP, PlaybackController, PlaybackEvent, PlaybackState, PlaybackTrackInfo,
+    AudioSource, AudioStreamInfo, DEFAULT_SEEK_STEP, FlacDecoder, HttpStreamSource,
+    LocalFileSource, NetworkFileSource, PlaybackController, PlaybackEvent, PlaybackState,
+    PlaybackTrackInfo, SourceDescriptor, estimate_bitrate_kbps, format_file_size,
+    format_sample_rate_khz,
 };
 
 /// Top-level command-line parser for Termwave.
@@ -44,7 +48,7 @@ pub enum Commands {
     /// Play a local audio file.
     Play(PlayArgs),
 
-    /// (planned) Inspect audio file metadata and stream properties.
+    /// Inspect audio file metadata and stream properties.
     Info(InfoArgs),
 
     /// (planned) Scan a directory into the local music library.
@@ -116,12 +120,16 @@ pub struct PlayArgs {
     pub device: Option<String>,
 }
 
-/// Arguments for the planned `info` subcommand.
+/// Arguments for the `info` subcommand.
 #[derive(Debug, Args, PartialEq, Eq)]
 pub struct InfoArgs {
-    /// Path to the audio file to inspect.
-    #[arg(value_name = "FILE", value_parser = parse_non_empty_path)]
-    pub file: PathBuf,
+    /// Local file path or remote URL (`http://`, `https://`, `webdav://`, `webdavs://`, `smb://`).
+    #[arg(value_name = "TARGET", value_parser = parse_non_empty_string)]
+    pub target: String,
+
+    /// Emit machine-readable JSON instead of formatted text.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
 }
 
 /// Arguments for the planned `scan` subcommand.
@@ -138,6 +146,15 @@ fn parse_non_empty_path(raw: &str) -> Result<PathBuf, String> {
         return Err("path argument cannot be empty or whitespace-only".to_string());
     }
     Ok(PathBuf::from(raw))
+}
+
+/// Validates that a CLI string argument (path or URL) is not empty or whitespace-only.
+fn parse_non_empty_string(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("target argument cannot be empty or whitespace-only".to_string());
+    }
+    Ok(trimmed.to_string())
 }
 
 /// Returns the application name and package version.
@@ -413,9 +430,7 @@ pub fn execute_with_shutdown(cli: Cli, shutdown: Arc<AtomicBool>) -> anyhow::Res
         Some(Commands::Play(args)) => {
             execute_play(&args, PlaybackController::new(), shutdown, false)
         }
-        Some(Commands::Info(_)) => {
-            anyhow::bail!("the 'info' subcommand is planned for a future phase")
-        }
+        Some(Commands::Info(args)) => execute_info(&args),
         Some(Commands::Scan(_)) => {
             anyhow::bail!("the 'scan' subcommand is planned for a future phase")
         }
@@ -498,6 +513,289 @@ fn execute_diagnostics(args: &DiagnosticsArgs) -> anyhow::Result<()> {
         );
     } else {
         print!("{rendered}");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+struct InspectedAudioInfo {
+    source: String,
+    descriptor: SourceDescriptor,
+    stream: AudioStreamInfo,
+    metadata: crate::metadata::TrackMetadata,
+    bitrate_kbps: Option<u32>,
+}
+
+fn is_http_url(target: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+fn is_network_target(target: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    lower.starts_with("webdav://")
+        || lower.starts_with("webdavs://")
+        || lower.starts_with("smb://")
+        || target.starts_with("\\\\")
+}
+
+fn sanitize_source_label(descriptor: &SourceDescriptor) -> String {
+    if descriptor.is_local() || descriptor.id.starts_with("\\\\") {
+        crate::logging::sanitize_path_for_log(Path::new(&descriptor.id))
+    } else {
+        crate::logging::sanitize_url_for_log(&descriptor.id)
+    }
+}
+
+fn build_inspected_audio_info(
+    descriptor: SourceDescriptor,
+    stream: AudioStreamInfo,
+    metadata: crate::metadata::TrackMetadata,
+) -> InspectedAudioInfo {
+    let bitrate_kbps = descriptor
+        .capabilities
+        .content_length
+        .and_then(|bytes| estimate_bitrate_kbps(bytes, stream.duration))
+        .or(metadata.bitrate_kbps);
+    let source = sanitize_source_label(&descriptor);
+    InspectedAudioInfo {
+        source,
+        descriptor,
+        stream,
+        metadata,
+        bitrate_kbps,
+    }
+}
+
+fn inspect_audio_target(target: &str) -> anyhow::Result<InspectedAudioInfo> {
+    if is_http_url(target) {
+        let http = HttpStreamSource::open(target)?;
+        let (decoder, metadata, descriptor) = http.into_decoder_and_metadata()?;
+        let stream = decoder.stream_info().clone();
+        return Ok(build_inspected_audio_info(descriptor, stream, metadata));
+    }
+
+    if is_network_target(target) {
+        let network = NetworkFileSource::open(target)?;
+        let descriptor = network.descriptor();
+        let decoder = FlacDecoder::from_audio_source(Box::new(network))?;
+        let stream = decoder.stream_info().clone();
+        let metadata = decoder.metadata().clone();
+        return Ok(build_inspected_audio_info(descriptor, stream, metadata));
+    }
+
+    let local = LocalFileSource::open(Path::new(target))?;
+    let validated = local.validated().clone();
+    let descriptor = local.descriptor();
+    let decoder = FlacDecoder::from_audio_source(Box::new(local))?;
+    let stream = decoder.stream_info().clone();
+    let mut metadata = crate::metadata::extract_metadata_or_default(&validated.path);
+    if metadata.artwork.is_none() {
+        metadata.artwork = decoder.metadata().artwork.clone();
+        metadata.has_artwork |= decoder.metadata().has_artwork;
+    }
+    if metadata.title.is_none() {
+        metadata.title = decoder.metadata().title.clone();
+    }
+
+    Ok(build_inspected_audio_info(descriptor, stream, metadata))
+}
+
+fn format_artwork_label(metadata: &crate::metadata::TrackMetadata) -> String {
+    if let Some(art) = &metadata.artwork {
+        let dims = art
+            .dimensions
+            .map(|d| format!("{}x{}, ", d.width, d.height))
+            .unwrap_or_default();
+        format!("{} {} ({dims}{} bytes)", art.format, art.role, art.byte_len)
+    } else if metadata.has_artwork {
+        "Present (exceeds memory cap)".to_string()
+    } else {
+        "None".to_string()
+    }
+}
+
+fn format_info_text(info: &InspectedAudioInfo) -> String {
+    let mut out = String::new();
+    let duration_label = info
+        .stream
+        .duration
+        .map_or_else(|| "Unknown".to_string(), format_duration);
+    let size_label = info
+        .descriptor
+        .capabilities
+        .content_length
+        .map_or_else(|| "Unknown".to_string(), format_file_size);
+    let bitrate_label = info
+        .bitrate_kbps
+        .map_or_else(|| "Unknown".to_string(), |b| format!("{b} kbps"));
+
+    let _ = writeln!(out, "Source:          {}", info.source);
+    let _ = writeln!(out, "Source Kind:     {}", info.descriptor.kind);
+    let _ = writeln!(
+        out,
+        "Seeking:         {}",
+        info.descriptor.capabilities.seek_indicator()
+    );
+    let _ = writeln!(out, "File Size:       {size_label}");
+    let _ = writeln!(out, "Codec:           {}", info.stream.codec);
+    let _ = writeln!(out, "Bit Depth:       {}", info.stream.bit_depth_label());
+    let _ = writeln!(
+        out,
+        "Sample Rate:     {}",
+        format_sample_rate_khz(info.stream.sample_rate)
+    );
+    let _ = writeln!(
+        out,
+        "Channels:        {}",
+        info.stream.channel_configuration()
+    );
+    let _ = writeln!(
+        out,
+        "Decoded Format:  {}",
+        info.stream.decoded_sample_format()
+    );
+    let _ = writeln!(out, "Duration:        {duration_label}");
+    let _ = writeln!(out, "Bitrate:         {bitrate_label}");
+
+    let track_num = match (info.metadata.track_number, info.metadata.track_total) {
+        (Some(n), Some(t)) => format!("{n}/{t}"),
+        (Some(n), None) => n.to_string(),
+        _ => "Unknown".to_string(),
+    };
+    let disc_num = match (info.metadata.disc_number, info.metadata.disc_total) {
+        (Some(n), Some(t)) => format!("{n}/{t}"),
+        (Some(n), None) => n.to_string(),
+        _ => "Unknown".to_string(),
+    };
+    let year_label = info
+        .metadata
+        .date
+        .clone()
+        .or_else(|| info.metadata.year.map(|y| y.to_string()))
+        .unwrap_or_else(|| "Unknown".to_string());
+
+    let _ = writeln!(
+        out,
+        "Title:           {}",
+        info.metadata.title.as_deref().unwrap_or("Unknown")
+    );
+    let _ = writeln!(
+        out,
+        "Artist:          {}",
+        info.metadata.artist.as_deref().unwrap_or("Unknown")
+    );
+    let _ = writeln!(
+        out,
+        "Album:           {}",
+        info.metadata.album.as_deref().unwrap_or("Unknown")
+    );
+    let _ = writeln!(
+        out,
+        "Album Artist:    {}",
+        info.metadata.album_artist.as_deref().unwrap_or("Unknown")
+    );
+    let _ = writeln!(out, "Track / Disc:    {track_num} / {disc_num}");
+    let _ = writeln!(
+        out,
+        "Genre / Date:    {} / {year_label}",
+        info.metadata.genre.as_deref().unwrap_or("Unknown")
+    );
+    let _ = writeln!(
+        out,
+        "Artwork:         {}",
+        format_artwork_label(&info.metadata)
+    );
+    out
+}
+
+fn json_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('"');
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn json_opt_str(val: Option<&str>) -> String {
+    match val {
+        Some(s) => json_escape(s),
+        None => "null".to_string(),
+    }
+}
+
+fn json_opt_u64(val: Option<u64>) -> String {
+    match val {
+        Some(n) => n.to_string(),
+        None => "null".to_string(),
+    }
+}
+
+fn format_info_json(info: &InspectedAudioInfo) -> String {
+    let duration_ms = info.stream.duration.map(|d| d.as_millis() as u64);
+    let (art_fmt, art_role, art_bytes, art_w, art_h) = match &info.metadata.artwork {
+        Some(art) => (
+            Some(art.format.to_string()),
+            Some(art.role.to_string()),
+            Some(art.byte_len as u64),
+            art.dimensions.map(|d| u64::from(d.width)),
+            art.dimensions.map(|d| u64::from(d.height)),
+        ),
+        None => (None, None, None, None, None),
+    };
+
+    format!(
+        "{{\n  \"source\": {},\n  \"source_kind\": {},\n  \"seeking\": {},\n  \"file_size_bytes\": {},\n  \"codec\": {},\n  \"bit_depth\": {},\n  \"sample_rate_hz\": {},\n  \"channels\": {},\n  \"channel_layout\": {},\n  \"decoded_format\": {},\n  \"duration_ms\": {},\n  \"bitrate_kbps\": {},\n  \"tags\": {{\n    \"title\": {},\n    \"artist\": {},\n    \"album\": {},\n    \"album_artist\": {},\n    \"track_number\": {},\n    \"track_total\": {},\n    \"disc_number\": {},\n    \"disc_total\": {},\n    \"genre\": {},\n    \"year\": {},\n    \"date\": {}\n  }},\n  \"artwork\": {{\n    \"present\": {},\n    \"format\": {},\n    \"role\": {},\n    \"byte_len\": {},\n    \"width\": {},\n    \"height\": {}\n  }}\n}}\n",
+        json_escape(&info.source),
+        json_escape(&info.descriptor.kind.to_string()),
+        json_escape(info.descriptor.capabilities.seek_indicator()),
+        json_opt_u64(info.descriptor.capabilities.content_length),
+        json_escape(info.stream.codec),
+        json_opt_u64(info.stream.bits_per_sample.map(u64::from)),
+        info.stream.sample_rate,
+        info.stream.channels,
+        json_escape(&info.stream.channel_configuration()),
+        json_escape(info.stream.decoded_sample_format()),
+        json_opt_u64(duration_ms),
+        json_opt_u64(info.bitrate_kbps.map(u64::from)),
+        json_opt_str(info.metadata.title.as_deref()),
+        json_opt_str(info.metadata.artist.as_deref()),
+        json_opt_str(info.metadata.album.as_deref()),
+        json_opt_str(info.metadata.album_artist.as_deref()),
+        json_opt_u64(info.metadata.track_number.map(u64::from)),
+        json_opt_u64(info.metadata.track_total.map(u64::from)),
+        json_opt_u64(info.metadata.disc_number.map(u64::from)),
+        json_opt_u64(info.metadata.disc_total.map(u64::from)),
+        json_opt_str(info.metadata.genre.as_deref()),
+        json_opt_u64(info.metadata.year.map(u64::from)),
+        json_opt_str(info.metadata.date.as_deref()),
+        info.metadata.has_artwork,
+        json_opt_str(art_fmt.as_deref()),
+        json_opt_str(art_role.as_deref()),
+        json_opt_u64(art_bytes),
+        json_opt_u64(art_w),
+        json_opt_u64(art_h),
+    )
+}
+
+fn execute_info(args: &InfoArgs) -> anyhow::Result<()> {
+    let info = inspect_audio_target(&args.target)?;
+    if args.json {
+        print!("{}", format_info_json(&info));
+    } else {
+        print!("{}", format_info_text(&info));
     }
     Ok(())
 }
@@ -934,8 +1232,14 @@ mod tests {
         assert_eq!(tui.command, Some(Commands::Tui));
         assert!(execute(tui).is_err());
 
-        let info = Cli::try_parse_from(["termwave", "info", "track.flac"]).unwrap();
-        assert!(execute(info).is_err());
+        let info = Cli::try_parse_from(["termwave", "info", "track.flac", "--json"]).unwrap();
+        assert_eq!(
+            info.command,
+            Some(Commands::Info(InfoArgs {
+                target: "track.flac".to_string(),
+                json: true,
+            }))
+        );
 
         let devices = Cli::try_parse_from(["termwave", "devices"]).unwrap();
         assert_eq!(devices.command, Some(Commands::Devices));
@@ -1196,5 +1500,108 @@ mod tests {
         assert_eq!(reset_cfg, crate::config::AppConfig::default());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_info_inspects_valid_flac_and_formats_text_and_json() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("sine_16bit_44100_stereo.flac");
+        let target = fixture.to_string_lossy().into_owned();
+
+        let inspected = inspect_audio_target(&target).expect("fixture info should succeed");
+        assert_eq!(inspected.stream.codec, "FLAC");
+        assert_eq!(inspected.stream.bits_per_sample, Some(16));
+        assert_eq!(inspected.stream.sample_rate, 44_100);
+        assert_eq!(inspected.stream.channels, 2);
+        assert_eq!(
+            inspected.descriptor.capabilities.seek_indicator(),
+            "Seekable"
+        );
+
+        let text = format_info_text(&inspected);
+        assert!(text.contains("Codec:           FLAC"));
+        assert!(text.contains("Bit Depth:       16-bit"));
+        assert!(text.contains("Sample Rate:     44.1 kHz"));
+        assert!(text.contains("Seeking:         Seekable"));
+        assert!(text.contains("Artwork:"));
+
+        let json = format_info_json(&inspected);
+        assert!(json.contains("\"codec\": \"FLAC\""));
+        assert!(json.contains("\"bit_depth\": 16"));
+        assert!(json.contains("\"sample_rate_hz\": 44100"));
+        assert!(json.contains("\"channels\": 2"));
+        assert!(json.contains("\"seeking\": \"Seekable\""));
+
+        let cli = Cli::try_parse_from(["termwave", "info", &target, "--json"]).unwrap();
+        execute(cli).expect("termwave info CLI execution should succeed");
+    }
+
+    #[test]
+    fn execute_info_rejects_missing_and_unsupported_files() {
+        let missing = Cli::try_parse_from(["termwave", "info", "does_not_exist_12345.flac"])
+            .expect("CLI syntax valid");
+        assert!(execute(missing).is_err());
+
+        let dir = std::env::temp_dir().join(format!(
+            "termwave_cli_info_bad_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad_file = dir.join("not_audio.mp3");
+        std::fs::write(&bad_file, b"ID3dummy_payload").unwrap();
+
+        let unsupported =
+            Cli::try_parse_from(["termwave", "info", bad_file.to_str().unwrap()]).unwrap();
+        assert!(execute(unsupported).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_info_inspects_remote_http_flac_and_sanitizes_credentials() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("sine_24bit_96000_mono.flac");
+        let bytes = std::fs::read(&fixture).expect("fixture readable");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0_u8; 1024];
+                let _ = io::Read::read(&mut stream, &mut req_buf);
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/flac\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&bytes);
+                let _ = stream.flush();
+            }
+        });
+
+        let secret_url = format!(
+            "http://alice:super_secret@127.0.0.1:{}/track.flac?token=xyz",
+            addr.port()
+        );
+        let inspected = inspect_audio_target(&secret_url).expect("remote HTTP info should succeed");
+        assert_eq!(inspected.stream.codec, "FLAC");
+        assert_eq!(inspected.stream.bits_per_sample, Some(24));
+        assert_eq!(inspected.stream.sample_rate, 96_000);
+        assert_eq!(inspected.stream.channels, 1);
+        assert!(!inspected.source.contains("super_secret"));
+        assert!(!inspected.source.contains("alice"));
+        assert!(!inspected.source.contains("token=xyz"));
+
+        let _ = server.join();
     }
 }
