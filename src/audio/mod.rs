@@ -6,6 +6,7 @@
 //! terminal rendering and blocking library operations.
 
 pub mod buffer;
+pub(crate) mod channel_source;
 pub mod decoder;
 pub mod equalizer;
 pub mod http;
@@ -20,6 +21,7 @@ pub mod source;
 pub mod validation;
 pub mod visualizer;
 pub mod volume;
+pub(crate) mod worker;
 
 use std::fmt;
 use std::path::PathBuf;
