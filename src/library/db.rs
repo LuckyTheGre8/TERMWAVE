@@ -250,6 +250,11 @@ pub struct LibraryDatabase {
 }
 
 impl LibraryDatabase {
+    /// Returns the default persistent SQLite library path alongside the user configuration.
+    pub fn default_path() -> std::path::PathBuf {
+        crate::config::AppConfig::default_config_path().with_file_name("library.db")
+    }
+
     /// Opens or creates a persistent SQLite library database at `path`,
     /// configures connection pragmas, and runs any pending migrations.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, LibraryError> {

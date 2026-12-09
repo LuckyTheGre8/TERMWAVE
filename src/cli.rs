@@ -51,7 +51,7 @@ pub enum Commands {
     /// Inspect audio file metadata and stream properties.
     Info(InfoArgs),
 
-    /// (planned) Scan a directory into the local music library.
+    /// Scan one or more directories into the local music library.
     Scan(ScanArgs),
 
     /// Launch the interactive terminal user interface.
@@ -132,12 +132,28 @@ pub struct InfoArgs {
     pub json: bool,
 }
 
-/// Arguments for the planned `scan` subcommand.
-#[derive(Debug, Args, PartialEq, Eq)]
+/// Arguments for the `scan` subcommand.
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
 pub struct ScanArgs {
-    /// Directory path to scan for music files.
+    /// Directory path(s) to scan (defaults to `[library].paths` in `config.toml`).
     #[arg(value_name = "DIR", value_parser = parse_non_empty_path)]
-    pub path: PathBuf,
+    pub paths: Vec<PathBuf>,
+
+    /// Verify leading container magic headers on each discovered audio file.
+    #[arg(long, default_value_t = false)]
+    pub verify_headers: bool,
+
+    /// Keep existing database entries for files missing under scanned directories.
+    #[arg(long, default_value_t = false)]
+    pub no_prune: bool,
+
+    /// Re-extract metadata even when file size and modification time are unchanged.
+    #[arg(long, default_value_t = false)]
+    pub force: bool,
+
+    /// Optional custom SQLite library database path.
+    #[arg(long, value_name = "PATH", value_parser = parse_non_empty_path)]
+    pub db: Option<PathBuf>,
 }
 
 /// Validates that a CLI path argument is not empty or whitespace-only.
@@ -431,9 +447,7 @@ pub fn execute_with_shutdown(cli: Cli, shutdown: Arc<AtomicBool>) -> anyhow::Res
             execute_play(&args, PlaybackController::new(), shutdown, false)
         }
         Some(Commands::Info(args)) => execute_info(&args),
-        Some(Commands::Scan(_)) => {
-            anyhow::bail!("the 'scan' subcommand is planned for a future phase")
-        }
+        Some(Commands::Scan(args)) => execute_scan(&args),
         Some(Commands::Tui) => {
             crate::tui::run_tui(shutdown)?;
             Ok(())
@@ -797,6 +811,98 @@ fn execute_info(args: &InfoArgs) -> anyhow::Result<()> {
     } else {
         print!("{}", format_info_text(&info));
     }
+    Ok(())
+}
+
+fn run_scan_with_config(
+    args: &ScanArgs,
+    config: &crate::config::AppConfig,
+) -> anyhow::Result<(
+    PathBuf,
+    crate::library::ScanSummary,
+    crate::library::IndexSummary,
+)> {
+    let roots = if args.paths.is_empty() {
+        config.library.paths.clone()
+    } else {
+        args.paths.clone()
+    };
+
+    if roots.is_empty() {
+        anyhow::bail!("no scan directories provided and [library].paths in config.toml is empty");
+    }
+
+    let db_path = args
+        .db
+        .clone()
+        .unwrap_or_else(crate::library::LibraryDatabase::default_path);
+    let mut db = crate::library::LibraryDatabase::open(&db_path)?;
+
+    let scan_options = crate::library::ScanOptions {
+        verify_headers: args.verify_headers || config.library.verify_headers,
+        ..Default::default()
+    };
+    let index_options = crate::library::IndexOptions {
+        force_reextract: args.force,
+        prune_missing: !args.no_prune,
+        detect_moves: true,
+    };
+
+    let scan_summary = crate::library::scan_directories(&roots, &scan_options)?;
+    let index_summary =
+        crate::library::index_scan_summary(&mut db, &roots, &scan_summary, &index_options)?;
+    Ok((db_path, scan_summary, index_summary))
+}
+
+fn format_scan_summary(
+    db_path: &Path,
+    scan: &crate::library::ScanSummary,
+    index: &crate::library::IndexSummary,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Database:    {}",
+        crate::logging::sanitize_path_for_log(db_path)
+    );
+    let _ = writeln!(out, "Discovered:  {} track(s)", scan.tracks.len());
+    let _ = writeln!(out, "Added:       {}", index.added_tracks);
+    let _ = writeln!(out, "Updated:     {}", index.updated_tracks);
+    let _ = writeln!(out, "Moved:       {}", index.moved_tracks);
+    let _ = writeln!(out, "Unchanged:   {}", index.unchanged_tracks);
+    let _ = writeln!(out, "Removed:     {}", index.removed_tracks);
+    let _ = writeln!(out, "Warnings:    {}", scan.warnings.len());
+    for warning in scan.warnings.iter().take(10) {
+        let loc = warning
+            .path
+            .as_deref()
+            .map(crate::logging::sanitize_path_for_log)
+            .unwrap_or_else(|| "<scan>".to_string());
+        let _ = writeln!(
+            out,
+            "  - {loc}: {}",
+            crate::logging::redact_sensitive_text(&warning.message)
+        );
+    }
+    if scan.warnings.len() > 10 {
+        let _ = writeln!(
+            out,
+            "  ... and {} more warning(s)",
+            scan.warnings.len() - 10
+        );
+    }
+    out
+}
+
+fn execute_scan(args: &ScanArgs) -> anyhow::Result<()> {
+    let config_path = crate::config::AppConfig::default_config_path();
+    let (config, _) =
+        crate::config::AppConfig::load_or_default_with_report(&config_path, false, false);
+    let (db_path, scan_summary, index_summary) = run_scan_with_config(args, &config)?;
+    print!(
+        "{}",
+        format_scan_summary(&db_path, &scan_summary, &index_summary)
+    );
     Ok(())
 }
 
@@ -1219,14 +1325,24 @@ mod tests {
 
     #[test]
     fn parses_planned_commands_and_reports_unimplemented() {
-        let scan = Cli::try_parse_from(["termwave", "scan", "/music"]).unwrap();
+        let scan = Cli::try_parse_from([
+            "termwave",
+            "scan",
+            "/music",
+            "--verify-headers",
+            "--no-prune",
+        ])
+        .unwrap();
         assert_eq!(
             scan.command,
             Some(Commands::Scan(ScanArgs {
-                path: PathBuf::from("/music"),
+                paths: vec![PathBuf::from("/music")],
+                verify_headers: true,
+                no_prune: true,
+                force: false,
+                db: None,
             }))
         );
-        assert!(execute(scan).is_err());
 
         let tui = Cli::try_parse_from(["termwave", "tui"]).unwrap();
         assert_eq!(tui.command, Some(Commands::Tui));
@@ -1603,5 +1719,88 @@ mod tests {
         assert!(!inspected.source.contains("token=xyz"));
 
         let _ = server.join();
+    }
+
+    #[test]
+    fn execute_scan_indexes_directory_and_respects_flags() {
+        let dir = std::env::temp_dir().join(format!(
+            "termwave_cli_scan_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let music_dir = dir.join("music");
+        std::fs::create_dir_all(&music_dir).unwrap();
+        let db_path = dir.join("library.db");
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("sine_16bit_44100_stereo.flac");
+        let track_path = music_dir.join("song.flac");
+        std::fs::copy(&fixture, &track_path).unwrap();
+
+        let cli = Cli::try_parse_from([
+            "termwave",
+            "scan",
+            music_dir.to_str().unwrap(),
+            "--verify-headers",
+            "--db",
+            db_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        execute(cli).expect("initial scan should succeed");
+
+        let db = crate::library::LibraryDatabase::open(&db_path).unwrap();
+        assert_eq!(db.list_tracks().unwrap().len(), 1);
+        drop(db);
+
+        // Second scan sees unchanged track
+        let args = ScanArgs {
+            paths: vec![music_dir.clone()],
+            verify_headers: true,
+            no_prune: false,
+            force: false,
+            db: Some(db_path.clone()),
+        };
+        let cfg = crate::config::AppConfig::default();
+        let (_, scan2, idx2) = run_scan_with_config(&args, &cfg).unwrap();
+        assert_eq!(scan2.tracks.len(), 1);
+        assert_eq!(idx2.unchanged_tracks, 1);
+        assert_eq!(idx2.added_tracks, 0);
+
+        // Remove file and scan with --no-prune: entry stays in DB
+        std::fs::remove_file(&track_path).unwrap();
+        let no_prune_args = ScanArgs {
+            no_prune: true,
+            ..args.clone()
+        };
+        let (_, scan3, idx3) = run_scan_with_config(&no_prune_args, &cfg).unwrap();
+        assert_eq!(scan3.tracks.len(), 0);
+        assert_eq!(idx3.removed_tracks, 0);
+
+        // Scan without --no-prune: entry is pruned
+        let (_, _, idx4) = run_scan_with_config(&args, &cfg).unwrap();
+        assert_eq!(idx4.removed_tracks, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_scan_rejects_empty_roots_and_missing_directory() {
+        let empty_args = ScanArgs {
+            paths: Vec::new(),
+            verify_headers: false,
+            no_prune: false,
+            force: false,
+            db: None,
+        };
+        let cfg = crate::config::AppConfig::default();
+        assert!(run_scan_with_config(&empty_args, &cfg).is_err());
+
+        let missing_cli =
+            Cli::try_parse_from(["termwave", "scan", "does_not_exist_scan_dir_12345"]).unwrap();
+        assert!(execute(missing_cli).is_err());
     }
 }
