@@ -54,6 +54,9 @@ pub enum Commands {
     /// Scan one or more directories into the local music library.
     Scan(ScanArgs),
 
+    /// Manage saved playlists and import/export M3U/M3U8 files.
+    Playlist(PlaylistArgs),
+
     /// Launch the interactive terminal user interface.
     Tui,
 
@@ -118,6 +121,67 @@ pub struct PlayArgs {
     /// Preferred audio output device name (defaults to persisted config or system default).
     #[arg(long, value_name = "NAME")]
     pub device: Option<String>,
+}
+
+/// Arguments for the `playlist` subcommand.
+#[derive(Debug, Clone, Args, PartialEq, Eq)]
+pub struct PlaylistArgs {
+    /// Playlist operation to perform.
+    #[command(subcommand)]
+    pub action: PlaylistAction,
+
+    /// Optional SQLite library database path (defaults to platform user data path).
+    #[arg(long, global = true, value_name = "PATH", value_parser = parse_non_empty_path)]
+    pub db: Option<PathBuf>,
+}
+
+/// Subcommands under `termwave playlist`.
+#[derive(Debug, Clone, Subcommand, PartialEq, Eq)]
+pub enum PlaylistAction {
+    /// List all saved playlists.
+    List,
+    /// Create a new empty playlist.
+    Create {
+        /// Playlist name.
+        #[arg(value_name = "NAME", value_parser = parse_non_empty_string)]
+        name: String,
+    },
+    /// Rename an existing playlist.
+    Rename {
+        /// Current playlist name.
+        #[arg(value_name = "OLD_NAME", value_parser = parse_non_empty_string)]
+        old_name: String,
+        /// New playlist name.
+        #[arg(value_name = "NEW_NAME", value_parser = parse_non_empty_string)]
+        new_name: String,
+    },
+    /// Delete a saved playlist.
+    Delete {
+        /// Playlist name.
+        #[arg(value_name = "NAME", value_parser = parse_non_empty_string)]
+        name: String,
+    },
+    /// Import an `.m3u` or `.m3u8` playlist file into the library database.
+    Import {
+        /// Path to `.m3u` or `.m3u8` file.
+        #[arg(value_name = "FILE", value_parser = parse_non_empty_path)]
+        file: PathBuf,
+        /// Optional target playlist name (defaults to file stem).
+        #[arg(long, value_name = "NAME", value_parser = parse_non_empty_string)]
+        name: Option<String>,
+    },
+    /// Export a saved playlist to an `.m3u8` or `.m3u` file.
+    Export {
+        /// Playlist name to export.
+        #[arg(value_name = "NAME", value_parser = parse_non_empty_string)]
+        name: String,
+        /// Output `.m3u` or `.m3u8` file path.
+        #[arg(value_name = "FILE", value_parser = parse_non_empty_path)]
+        file: PathBuf,
+        /// Write relative paths when tracks reside under the output file's directory.
+        #[arg(long, default_value_t = false)]
+        relative: bool,
+    },
 }
 
 /// Arguments for the `info` subcommand.
@@ -448,6 +512,7 @@ pub fn execute_with_shutdown(cli: Cli, shutdown: Arc<AtomicBool>) -> anyhow::Res
         }
         Some(Commands::Info(args)) => execute_info(&args),
         Some(Commands::Scan(args)) => execute_scan(&args),
+        Some(Commands::Playlist(args)) => execute_playlist(&args),
         Some(Commands::Tui) => {
             crate::tui::run_tui(shutdown)?;
             Ok(())
@@ -904,6 +969,166 @@ fn execute_scan(args: &ScanArgs) -> anyhow::Result<()> {
         format_scan_summary(&db_path, &scan_summary, &index_summary)
     );
     Ok(())
+}
+
+fn execute_playlist(args: &PlaylistArgs) -> anyhow::Result<()> {
+    let output = run_playlist_action(args)?;
+    print!("{output}");
+    Ok(())
+}
+
+fn run_playlist_action(args: &PlaylistArgs) -> anyhow::Result<String> {
+    use crate::library::{
+        LibraryDatabase, M3uWarning, NewTrackRecord, entries_from_playlist_tracks, parse_m3u_file,
+        write_m3u8_file,
+    };
+
+    let db_path = args
+        .db
+        .clone()
+        .unwrap_or_else(LibraryDatabase::default_path);
+    let mut db = LibraryDatabase::open(&db_path)?;
+    let mut out = String::new();
+
+    match &args.action {
+        PlaylistAction::List => {
+            let playlists = db.list_playlists()?;
+            if playlists.is_empty() {
+                writeln!(out, "No saved playlists.")?;
+            } else {
+                for pl in playlists {
+                    writeln!(out, "{} ({} tracks)", pl.name, pl.track_count)?;
+                }
+            }
+        }
+        PlaylistAction::Create { name } => {
+            let created = db.create_playlist(name)?;
+            writeln!(
+                out,
+                "Created playlist '{}' (id: {}).",
+                created.name, created.id
+            )?;
+        }
+        PlaylistAction::Rename { old_name, new_name } => {
+            let pl = db
+                .get_playlist_by_name(old_name)?
+                .ok_or_else(|| anyhow::anyhow!("playlist '{}' not found", old_name))?;
+            let renamed = db
+                .rename_playlist(pl.id, new_name)?
+                .ok_or_else(|| anyhow::anyhow!("playlist '{}' not found", old_name))?;
+            writeln!(out, "Renamed playlist '{}' to '{}'.", pl.name, renamed.name)?;
+        }
+        PlaylistAction::Delete { name } => {
+            let pl = db
+                .get_playlist_by_name(name)?
+                .ok_or_else(|| anyhow::anyhow!("playlist '{}' not found", name))?;
+            db.delete_playlist(pl.id)?;
+            writeln!(out, "Deleted playlist '{}'.", pl.name)?;
+        }
+        PlaylistAction::Import { file, name } => {
+            let playlist_name = match name {
+                Some(n) => n.clone(),
+                None => file
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("cannot derive playlist name from '{}'", file.display())
+                    })?,
+            };
+
+            let parsed = parse_m3u_file(file)?;
+            let mut track_ids = Vec::with_capacity(parsed.entries.len());
+            for entry in &parsed.entries {
+                let path_str = entry.path.to_string_lossy();
+                if let Some(existing) = db.get_track_by_path(&path_str)? {
+                    track_ids.push(existing.id);
+                    continue;
+                }
+
+                let file_size = std::fs::metadata(&entry.path).map(|m| m.len()).unwrap_or(0);
+                let inserted = db.upsert_track(&NewTrackRecord {
+                    source_path: path_str.into_owned(),
+                    title: entry.title.clone(),
+                    artist: entry.artist.clone(),
+                    album: None,
+                    album_artist: None,
+                    artist_id: None,
+                    album_id: None,
+                    genre: None,
+                    duration_ms: entry.duration_secs.map(|s| s.saturating_mul(1000)),
+                    codec: entry
+                        .path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.to_ascii_uppercase())
+                        .unwrap_or_else(|| "UNKNOWN".to_string()),
+                    sample_rate: None,
+                    bit_depth: None,
+                    channels: None,
+                    file_size,
+                    track_number: None,
+                    disc_number: None,
+                    last_modified: None,
+                })?;
+                track_ids.push(inserted.id);
+            }
+
+            let playlist = match db.get_playlist_by_name(&playlist_name)? {
+                Some(existing) => existing,
+                None => db.create_playlist(&playlist_name)?,
+            };
+            db.replace_playlist_tracks(playlist.id, &track_ids)?;
+
+            writeln!(
+                out,
+                "Imported {} track(s) into playlist '{}'.",
+                track_ids.len(),
+                playlist.name
+            )?;
+            for warning in &parsed.warnings {
+                match warning {
+                    M3uWarning::MalformedDirective { line, content } => {
+                        writeln!(
+                            out,
+                            "Warning (line {line}): malformed directive '{content}'"
+                        )?;
+                    }
+                    M3uWarning::MissingTarget { line, path } => {
+                        writeln!(
+                            out,
+                            "Warning (line {line}): missing target '{}'",
+                            path.display()
+                        )?;
+                    }
+                    M3uWarning::TruncatedByLimit { max_lines } => {
+                        writeln!(out, "Warning: truncated playlist at {max_lines} lines")?;
+                    }
+                }
+            }
+        }
+        PlaylistAction::Export {
+            name,
+            file,
+            relative,
+        } => {
+            let pl = db
+                .get_playlist_by_name(name)?
+                .ok_or_else(|| anyhow::anyhow!("playlist '{}' not found", name))?;
+            let tracks = db.get_playlist_tracks(pl.id)?;
+            let entries = entries_from_playlist_tracks(&tracks);
+            write_m3u8_file(file, &entries, *relative)?;
+            writeln!(
+                out,
+                "Exported {} track(s) from '{}' to '{}'.",
+                entries.len(),
+                pl.name,
+                file.display()
+            )?;
+        }
+    }
+
+    Ok(out)
 }
 
 fn execute_config(args: &ConfigArgs) -> anyhow::Result<()> {
@@ -1802,5 +2027,119 @@ mod tests {
         let missing_cli =
             Cli::try_parse_from(["termwave", "scan", "does_not_exist_scan_dir_12345"]).unwrap();
         assert!(execute(missing_cli).is_err());
+    }
+
+    #[test]
+    fn parses_and_executes_playlist_cli_subcommands_end_to_end() {
+        let temp_dir = std::env::temp_dir().join("termwave_phase73_playlist_cli_test");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let db_path = temp_dir.join("library.db");
+        let db_str = db_path.to_string_lossy().into_owned();
+        let track_path = temp_dir.join("track_01.flac");
+        std::fs::write(&track_path, b"fLaC").unwrap();
+
+        let m3u_in = temp_dir.join("import.m3u8");
+        std::fs::write(
+            &m3u_in,
+            "#EXTM3U\n#EXTINF:200,Miles Davis - Blue\ntrack_01.flac\nmissing.flac\n",
+        )
+        .unwrap();
+
+        // Create & Rename
+        let cli_create =
+            Cli::try_parse_from(["termwave", "playlist", "--db", &db_str, "create", "Jazz"])
+                .unwrap();
+        assert!(matches!(
+            cli_create.command,
+            Some(Commands::Playlist(PlaylistArgs {
+                action: PlaylistAction::Create { .. },
+                ..
+            }))
+        ));
+        if let Some(Commands::Playlist(args)) = cli_create.command {
+            let out = run_playlist_action(&args).unwrap();
+            assert!(out.contains("Created playlist 'Jazz'"));
+        }
+
+        let cli_rename = Cli::try_parse_from([
+            "termwave",
+            "playlist",
+            "--db",
+            &db_str,
+            "rename",
+            "Jazz",
+            "Late Jazz",
+        ])
+        .unwrap();
+        if let Some(Commands::Playlist(args)) = cli_rename.command {
+            let out = run_playlist_action(&args).unwrap();
+            assert!(out.contains("Renamed playlist 'Jazz' to 'Late Jazz'"));
+        }
+
+        // Import M3U8 (with warning for missing.flac)
+        let cli_import = Cli::try_parse_from([
+            "termwave",
+            "playlist",
+            "--db",
+            &db_str,
+            "import",
+            &m3u_in.to_string_lossy(),
+            "--name",
+            "Imported",
+        ])
+        .unwrap();
+        if let Some(Commands::Playlist(args)) = cli_import.command {
+            let out = run_playlist_action(&args).unwrap();
+            assert!(out.contains("Imported 1 track(s) into playlist 'Imported'"));
+            assert!(out.contains("Warning (line 4): missing target"));
+        }
+
+        // List
+        let cli_list =
+            Cli::try_parse_from(["termwave", "playlist", "--db", &db_str, "list"]).unwrap();
+        if let Some(Commands::Playlist(args)) = cli_list.command {
+            let out = run_playlist_action(&args).unwrap();
+            assert!(out.contains("Imported (1 tracks)"));
+            assert!(out.contains("Late Jazz (0 tracks)"));
+        }
+
+        // Export
+        let m3u_out = temp_dir.join("exported.m3u8");
+        let cli_export = Cli::try_parse_from([
+            "termwave",
+            "playlist",
+            "--db",
+            &db_str,
+            "export",
+            "Imported",
+            &m3u_out.to_string_lossy(),
+            "--relative",
+        ])
+        .unwrap();
+        if let Some(Commands::Playlist(args)) = cli_export.command {
+            let out = run_playlist_action(&args).unwrap();
+            assert!(out.contains("Exported 1 track(s) from 'Imported'"));
+        }
+        let exported_text = std::fs::read_to_string(&m3u_out).unwrap();
+        assert!(exported_text.contains("track_01.flac"));
+
+        // Delete
+        let cli_delete = Cli::try_parse_from([
+            "termwave",
+            "playlist",
+            "--db",
+            &db_str,
+            "delete",
+            "Late Jazz",
+        ])
+        .unwrap();
+        if let Some(Commands::Playlist(args)) = cli_delete.command {
+            let out = run_playlist_action(&args).unwrap();
+            assert!(out.contains("Deleted playlist 'Late Jazz'"));
+        }
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
