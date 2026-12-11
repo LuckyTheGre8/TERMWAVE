@@ -9,6 +9,7 @@ pub mod favorites;
 pub mod history;
 pub mod indexer;
 pub mod network;
+pub mod playlists;
 pub mod scanner;
 pub mod search;
 
@@ -33,6 +34,7 @@ pub use network::{
     NetworkScanSummary, RemoteTrackEntry, WebDavEntry, discover_network_library,
     index_network_library, parse_webdav_propfind_response,
 };
+pub use playlists::LoadedPlaylistQueue;
 pub use scanner::{
     BackgroundScanHandle, ScanOptions, ScanProgress, ScanSummary, ScanWarning, ScannedAudioFormat,
     ScannedTrack, scan_directories, scan_directory, spawn_directory_scan,
