@@ -8,6 +8,7 @@ pub mod db;
 pub mod favorites;
 pub mod history;
 pub mod indexer;
+pub mod m3u;
 pub mod network;
 pub mod playlists;
 pub mod scanner;
@@ -28,6 +29,11 @@ pub use history::{
 };
 pub use indexer::{
     IndexOptions, IndexSummary, index_directory, index_scan_summary, rescan_library,
+};
+pub use m3u::{
+    M3uEntry, M3uWarning, MAX_M3U_FILE_BYTES, MAX_M3U_LINES, ParsedM3uPlaylist,
+    entries_from_playlist_tracks, parse_m3u_file, parse_m3u_str, parse_m3u_str_with_options,
+    serialize_m3u8, write_m3u8_file,
 };
 pub use network::{
     NetworkIndexSummary, NetworkLibraryRoot, NetworkRootHealth, NetworkScanOptions,
