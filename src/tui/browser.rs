@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use crate::library::{
     AlbumRecord, ArtistRecord, FavoriteTrack, LibraryDatabase, LibraryError, PlaybackHistoryEntry,
-    TrackRecord,
+    PlaylistRecord, PlaylistTrackRecord, TrackRecord,
 };
 
 use super::layout::NavSection;
@@ -92,6 +92,16 @@ impl ListCursor {
     }
 }
 
+/// Active sub-pane inside the split Playlists view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PlaylistFocusPane {
+    /// Left pane listing saved playlists.
+    #[default]
+    Playlists,
+    /// Right pane listing tracks inside the selected playlist.
+    Tracks,
+}
+
 /// Holds library records and per-section selection state for the TUI browser.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LibraryBrowser {
@@ -105,23 +115,32 @@ pub struct LibraryBrowser {
     pub favorites: Vec<FavoriteTrack>,
     /// Recently played history entries loaded from SQLite.
     pub recently_played: Vec<PlaybackHistoryEntry>,
+    /// Persisted user playlists loaded from SQLite.
+    pub playlists: Vec<PlaylistRecord>,
+    /// Tracks belonging to the currently selected playlist.
+    pub playlist_tracks: Vec<PlaylistTrackRecord>,
+    /// Active pane inside [`NavSection::Playlists`].
+    pub playlist_pane: PlaylistFocusPane,
     tracks_cursor: ListCursor,
     albums_cursor: ListCursor,
     artists_cursor: ListCursor,
     favorites_cursor: ListCursor,
     recent_cursor: ListCursor,
+    playlists_cursor: ListCursor,
+    playlist_tracks_cursor: ListCursor,
     album_track_counts: HashMap<i64, usize>,
     artist_track_counts: HashMap<i64, usize>,
 }
 
 impl LibraryBrowser {
-    /// Queries tracks, albums, artists, favorites, and recent history from `db`.
+    /// Queries tracks, albums, artists, favorites, recent history, and playlists from `db`.
     pub fn load_from_database(&mut self, db: &LibraryDatabase) -> Result<(), LibraryError> {
         self.tracks = db.list_tracks()?;
         self.albums = db.list_albums()?;
         self.artists = db.list_artists()?;
         self.favorites = db.list_favorites()?;
         self.recently_played = db.recently_played_unique_tracks(50)?;
+        self.playlists = db.list_playlists()?;
 
         self.album_track_counts.clear();
         self.artist_track_counts.clear();
@@ -139,8 +158,74 @@ impl LibraryBrowser {
         self.artists_cursor.clamp(self.artists.len());
         self.favorites_cursor.clamp(self.favorites.len());
         self.recent_cursor.clamp(self.recently_played.len());
+        self.playlists_cursor.clamp(self.playlists.len());
+        self.reload_selected_playlist_tracks(db)?;
 
         Ok(())
+    }
+
+    /// Refreshes [`Self::playlist_tracks`] for the currently selected playlist.
+    pub fn reload_selected_playlist_tracks(
+        &mut self,
+        db: &LibraryDatabase,
+    ) -> Result<(), LibraryError> {
+        if let Some(playlist) = self.selected_playlist() {
+            self.playlist_tracks = db.get_playlist_tracks(playlist.id)?;
+        } else {
+            self.playlist_tracks.clear();
+        }
+        self.playlist_tracks_cursor
+            .clamp(self.playlist_tracks.len());
+        Ok(())
+    }
+
+    /// Toggles focus between the playlist list and playlist tracks panes.
+    pub fn switch_playlist_pane(&mut self) {
+        self.playlist_pane = match self.playlist_pane {
+            PlaylistFocusPane::Playlists => PlaylistFocusPane::Tracks,
+            PlaylistFocusPane::Tracks => PlaylistFocusPane::Playlists,
+        };
+    }
+
+    /// Returns the currently selected playlist, if any.
+    pub fn selected_playlist(&self) -> Option<&PlaylistRecord> {
+        if self.playlists.is_empty() {
+            return None;
+        }
+        self.playlists
+            .get(self.playlists_cursor.index(self.playlists.len()))
+    }
+
+    /// Returns the selected playlist index, if any.
+    pub fn selected_playlist_index(&self) -> Option<usize> {
+        if self.playlists.is_empty() {
+            None
+        } else {
+            Some(self.playlists_cursor.index(self.playlists.len()))
+        }
+    }
+
+    /// Returns the currently selected playlist track entry, if any.
+    pub fn selected_playlist_track(&self) -> Option<&PlaylistTrackRecord> {
+        if self.playlist_tracks.is_empty() {
+            return None;
+        }
+        self.playlist_tracks.get(
+            self.playlist_tracks_cursor
+                .index(self.playlist_tracks.len()),
+        )
+    }
+
+    /// Returns the selected track index inside the active playlist, if any.
+    pub fn selected_playlist_track_index(&self) -> Option<usize> {
+        if self.playlist_tracks.is_empty() {
+            None
+        } else {
+            Some(
+                self.playlist_tracks_cursor
+                    .index(self.playlist_tracks.len()),
+            )
+        }
     }
 
     /// Returns the number of items in `section`.
@@ -151,6 +236,10 @@ impl LibraryBrowser {
             NavSection::Artists => self.artists.len(),
             NavSection::Favorites => self.favorites.len(),
             NavSection::RecentlyPlayed => self.recently_played.len(),
+            NavSection::Playlists => match self.playlist_pane {
+                PlaylistFocusPane::Playlists => self.playlists.len(),
+                PlaylistFocusPane::Tracks => self.playlist_tracks.len(),
+            },
             _ => 0,
         }
     }
@@ -167,6 +256,10 @@ impl LibraryBrowser {
             NavSection::Artists => self.artists_cursor.index(len),
             NavSection::Favorites => self.favorites_cursor.index(len),
             NavSection::RecentlyPlayed => self.recent_cursor.index(len),
+            NavSection::Playlists => match self.playlist_pane {
+                PlaylistFocusPane::Playlists => self.playlists_cursor.index(len),
+                PlaylistFocusPane::Tracks => self.playlist_tracks_cursor.index(len),
+            },
             _ => return None,
         };
         Some(idx)
@@ -282,9 +375,27 @@ impl LibraryBrowser {
                 .recently_played
                 .get(index)
                 .map(|entry| &entry.track.source_path),
+            NavSection::Playlists if self.playlist_pane == PlaylistFocusPane::Tracks => self
+                .playlist_tracks
+                .get(index)
+                .map(|entry| &entry.track.source_path),
             _ => None,
         }?;
         Some(PathBuf::from(path))
+    }
+
+    /// Returns the SQLite track ID selected in `section`, if any.
+    pub fn selected_track_id(&self, section: NavSection) -> Option<i64> {
+        let index = self.selected_index(section)?;
+        match section {
+            NavSection::Library => self.tracks.get(index).map(|t| t.id),
+            NavSection::Favorites => self.favorites.get(index).map(|f| f.track.id),
+            NavSection::RecentlyPlayed => self.recently_played.get(index).map(|e| e.track.id),
+            NavSection::Playlists if self.playlist_pane == PlaylistFocusPane::Tracks => {
+                self.playlist_tracks.get(index).map(|pt| pt.track.id)
+            }
+            _ => None,
+        }
     }
 
     fn cursor_mut(&mut self, section: NavSection) -> Option<&mut ListCursor> {
@@ -294,6 +405,10 @@ impl LibraryBrowser {
             NavSection::Artists => Some(&mut self.artists_cursor),
             NavSection::Favorites => Some(&mut self.favorites_cursor),
             NavSection::RecentlyPlayed => Some(&mut self.recent_cursor),
+            NavSection::Playlists => match self.playlist_pane {
+                PlaylistFocusPane::Playlists => Some(&mut self.playlists_cursor),
+                PlaylistFocusPane::Tracks => Some(&mut self.playlist_tracks_cursor),
+            },
             _ => None,
         }
     }

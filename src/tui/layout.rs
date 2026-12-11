@@ -9,8 +9,9 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, LineGauge, List, ListItem, ListState, Paragraph};
 
+use super::browser::PlaylistFocusPane;
 use super::keymap::DOCUMENTED_SHORTCUTS;
-use super::{NowPlayingInfo, TuiState};
+use super::{NowPlayingInfo, PlaylistPromptMode, TuiState};
 
 /// Primary navigation sections displayed in the sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -506,6 +507,192 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState, np: &Now
 
             render_selectable_list(frame, area, block, items, win_selected, is_focused);
         }
+        NavSection::Playlists => {
+            let inner = block.inner(area);
+            frame.render_widget(block, area);
+
+            let has_footer = state.playlist_prompt.is_some() || state.playlist_status.is_some();
+            let (split_area, footer_area) = if has_footer && inner.height > 4 {
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Min(3), Constraint::Length(1)])
+                    .split(inner);
+                (chunks[0], Some(chunks[1]))
+            } else {
+                (inner, None)
+            };
+
+            let panes = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
+                .split(split_area);
+
+            let left_focused =
+                is_focused && state.library.playlist_pane == PlaylistFocusPane::Playlists;
+            let right_focused =
+                is_focused && state.library.playlist_pane == PlaylistFocusPane::Tracks;
+
+            let left_block = Block::default()
+                .title(Span::styled(
+                    " Saved Playlists ",
+                    Style::default()
+                        .fg(if left_focused {
+                            Color::Cyan
+                        } else {
+                            Color::White
+                        })
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(if left_focused {
+                    Color::Cyan
+                } else {
+                    Color::DarkGray
+                }));
+
+            let left_rows = panes[0].height.saturating_sub(2) as usize;
+            if state.library.playlists.is_empty() {
+                render_empty_section(
+                    frame,
+                    panes[0],
+                    left_block,
+                    "No saved playlists yet.",
+                    "Press 'z' to create one or 'w' to save the active queue.",
+                );
+            } else {
+                let selected = state.library.selected_playlist_index();
+                let (window, win_selected) =
+                    visible_list_window(state.library.playlists.len(), selected, left_rows);
+                let items: Vec<ListItem> = state.library.playlists[window]
+                    .iter()
+                    .map(|pl| {
+                        let suffix = if pl.track_count == 1 {
+                            "1 track".to_string()
+                        } else {
+                            format!("{} tracks", pl.track_count)
+                        };
+                        ListItem::new(Line::from(vec![
+                            Span::styled(pl.name.as_str(), Style::default().fg(Color::White)),
+                            Span::styled(
+                                format!("  ({suffix})"),
+                                Style::default().fg(Color::DarkGray),
+                            ),
+                        ]))
+                    })
+                    .collect();
+                render_selectable_list(
+                    frame,
+                    panes[0],
+                    left_block,
+                    items,
+                    win_selected,
+                    left_focused,
+                );
+            }
+
+            let right_title = match state.library.selected_playlist() {
+                Some(pl) => format!(" Tracks — {} ", pl.name),
+                None => " Tracks ".to_string(),
+            };
+            let right_block = Block::default()
+                .title(Span::styled(
+                    right_title,
+                    Style::default()
+                        .fg(if right_focused {
+                            Color::Cyan
+                        } else {
+                            Color::White
+                        })
+                        .add_modifier(Modifier::BOLD),
+                ))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(if right_focused {
+                    Color::Cyan
+                } else {
+                    Color::DarkGray
+                }));
+
+            let right_rows = panes[1].height.saturating_sub(2) as usize;
+            if state.library.selected_playlist().is_none() {
+                render_empty_section(
+                    frame,
+                    panes[1],
+                    right_block,
+                    "No playlist selected.",
+                    "Create a playlist with 'z' or save the queue with 'w'.",
+                );
+            } else if state.library.playlist_tracks.is_empty() {
+                render_empty_section(
+                    frame,
+                    panes[1],
+                    right_block,
+                    "Playlist is empty.",
+                    "Select a track in Library/Search and press 'b' to add it here.",
+                );
+            } else {
+                let selected = state.library.selected_playlist_track_index();
+                let (window, win_selected) =
+                    visible_list_window(state.library.playlist_tracks.len(), selected, right_rows);
+                let items: Vec<ListItem> = state.library.playlist_tracks[window]
+                    .iter()
+                    .map(|entry| {
+                        let title = entry.track.title.as_deref().unwrap_or("Unknown Title");
+                        let artist = entry.track.artist.as_deref().unwrap_or("Unknown Artist");
+                        let duration = format_duration_ms(entry.track.duration_ms);
+                        ListItem::new(Line::from(vec![
+                            Span::styled(
+                                format!("{:>2}. ", entry.position + 1),
+                                Style::default().fg(Color::DarkGray),
+                            ),
+                            Span::styled(title, Style::default().fg(Color::White)),
+                            Span::styled(
+                                format!(" — {artist}  [{duration}]"),
+                                Style::default().fg(Color::Gray),
+                            ),
+                        ]))
+                    })
+                    .collect();
+                render_selectable_list(
+                    frame,
+                    panes[1],
+                    right_block,
+                    items,
+                    win_selected,
+                    right_focused,
+                );
+            }
+
+            if let Some(footer) = footer_area {
+                let footer_line = if let Some(prompt) = &state.playlist_prompt {
+                    let label = match prompt.mode {
+                        PlaylistPromptMode::Create => "New playlist: ",
+                        PlaylistPromptMode::Rename(_) => "Rename playlist: ",
+                        PlaylistPromptMode::SaveQueue => "Save queue as: ",
+                    };
+                    Line::from(vec![
+                        Span::styled(
+                            label,
+                            Style::default()
+                                .fg(Color::Cyan)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(prompt.buffer.as_str(), Style::default().fg(Color::White)),
+                        Span::styled(
+                            "_  (Enter: confirm | Esc: cancel)",
+                            Style::default().fg(Color::DarkGray),
+                        ),
+                    ])
+                } else if let Some(status) = &state.playlist_status {
+                    Line::from(Span::styled(
+                        status.as_str(),
+                        Style::default().fg(Color::Yellow),
+                    ))
+                } else {
+                    Line::from("")
+                };
+                frame.render_widget(Paragraph::new(footer_line), footer);
+            }
+        }
         NavSection::Home => {
             let mut lines = vec![
                 Line::from(Span::styled(
@@ -515,10 +702,11 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState, np: &Now
                         .add_modifier(Modifier::BOLD),
                 )),
                 Line::from(format!(
-                    "Tracks: {}  |  Albums: {}  |  Artists: {}  |  Favorites: {}",
+                    "Tracks: {}  |  Albums: {}  |  Artists: {}  |  Playlists: {}  |  Favorites: {}",
                     state.library.tracks.len(),
                     state.library.albums.len(),
                     state.library.artists.len(),
+                    state.library.playlists.len(),
                     state.library.favorites.len(),
                 )),
                 Line::from(""),
@@ -821,30 +1009,6 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState, np: &Now
                 Line::from(Span::styled(
                     "Press 't' or Enter to cycle theme preset",
                     Style::default().fg(state.theme.accent),
-                )),
-            ];
-            let panel = Paragraph::new(lines)
-                .alignment(Alignment::Left)
-                .block(block);
-            frame.render_widget(panel, area);
-        }
-        other => {
-            let lines = vec![
-                Line::from(Span::styled(
-                    other.label(),
-                    Style::default()
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    other.description(),
-                    Style::default().fg(Color::Gray),
-                )),
-                Line::from(""),
-                Line::from(Span::styled(
-                    "Tab: switch focus  |  Up/Down: navigate  |  q / Esc / Ctrl+C: quit",
-                    Style::default().fg(Color::DarkGray),
                 )),
             ];
             let panel = Paragraph::new(lines)

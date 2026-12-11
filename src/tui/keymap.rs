@@ -121,8 +121,20 @@ pub enum TuiAction {
     SearchInputChar(char),
     /// Delete the last character from the active search input.
     SearchInputBackspace,
-    /// Exit active search input mode while keeping focus on results.
+    /// Exit active text input mode without submitting (`Esc`).
     SearchExitInput,
+    /// Submit the active text input (`Enter`).
+    TextInputSubmit,
+    /// Prompt to create a new empty playlist (`N`).
+    PlaylistCreatePrompt,
+    /// Prompt to rename the selected playlist (`R`).
+    PlaylistRenamePrompt,
+    /// Prompt to save the active queue as a new playlist (`w`).
+    PlaylistSaveQueue,
+    /// Add the selected track to the active/selected playlist (`b`).
+    PlaylistAddTrack,
+    /// Switch between Playlists list and Tracks panes (`o`).
+    PlaylistSwitchPane,
     /// Cycle the active UI theme preset (`t` or Enter in Settings).
     CycleTheme,
     /// Cycle ReplayGain mode (`Off -> Track -> Album -> Off`) (`y`).
@@ -221,6 +233,16 @@ pub const DOCUMENTED_SHORTCUTS: &[ShortcutDoc] = &[
         key: "c",
         scope: "Queue",
         description: "Clear queue (when stopped)",
+    },
+    ShortcutDoc {
+        key: "z / i / o",
+        scope: "Playlists",
+        description: "New / Rename / Switch pane",
+    },
+    ShortcutDoc {
+        key: "w / b",
+        scope: "Playlists",
+        description: "Save queue / Add track to playlist",
     },
     ShortcutDoc {
         key: "y / v / { }",
@@ -324,7 +346,7 @@ pub fn resolve_key_action_with_config(
         return match key.code {
             KeyCode::Esc => TuiAction::SearchExitInput,
             KeyCode::Tab => TuiAction::CycleFocus,
-            KeyCode::Enter => TuiAction::SearchExitInput,
+            KeyCode::Enter => TuiAction::TextInputSubmit,
             KeyCode::Backspace => TuiAction::SearchInputBackspace,
             KeyCode::Up => TuiAction::ListUp,
             KeyCode::Down => TuiAction::ListDown,
@@ -405,6 +427,11 @@ pub fn resolve_key_action_with_config(
         KeyCode::Char('J') => return TuiAction::QueueMoveDown,
         KeyCode::Char('K') => return TuiAction::QueueMoveUp,
         KeyCode::Char('c') | KeyCode::Char('C') => return TuiAction::QueueClear,
+        KeyCode::Char('z') | KeyCode::Char('Z') => return TuiAction::PlaylistCreatePrompt,
+        KeyCode::Char('i') | KeyCode::Char('I') => return TuiAction::PlaylistRenamePrompt,
+        KeyCode::Char('w') | KeyCode::Char('W') => return TuiAction::PlaylistSaveQueue,
+        KeyCode::Char('b') | KeyCode::Char('B') => return TuiAction::PlaylistAddTrack,
+        KeyCode::Char('o') | KeyCode::Char('O') => return TuiAction::PlaylistSwitchPane,
         KeyCode::Char('t') | KeyCode::Char('T') => return TuiAction::CycleTheme,
         KeyCode::Char('y') | KeyCode::Char('Y') => return TuiAction::CycleReplayGainMode,
         KeyCode::Char('v') => return TuiAction::ToggleReplayGainClipGuard,

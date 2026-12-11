@@ -27,7 +27,7 @@ use thiserror::Error;
 use crate::audio::{
     AudioError, AudioSampleTap, EQ_BAND_COUNT, EqualizerConfig, MAX_EQ_GAIN_DB, MAX_PREAMP_DB,
     MIN_EQ_GAIN_DB, MIN_PREAMP_DB, PlaybackController, PlaybackSnapshot, PlaybackState,
-    QueueSnapshot, ReplayGainMode, SpectrumAnalyzer,
+    QueueSnapshot, ReplayGainMode, SpectrumAnalyzer, TrackQueue,
 };
 use crate::config::{AppConfig, ConfigError, ThemeConfig};
 use crate::library::{LibraryDatabase, LibraryError};
@@ -37,7 +37,7 @@ pub use artwork::{
     detect_protocol_from_env, detect_terminal_image_protocol, encode_iterm2_image,
     encode_kitty_png, kitty_delete_sequence,
 };
-pub use browser::{LibraryBrowser, ListCursor};
+pub use browser::{LibraryBrowser, ListCursor, PlaylistFocusPane};
 pub use keymap::{
     DOCUMENTED_SHORTCUTS, RepeatMode, ShortcutDoc, TuiAction, dispatch_playback_action,
     resolve_key_action, resolve_key_action_with_config,
@@ -108,6 +108,26 @@ pub enum TuiInputEvent {
     Tick,
 }
 
+/// Mode for an active inline playlist name prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistPromptMode {
+    /// Creating a new empty playlist (`N`).
+    Create,
+    /// Renaming an existing playlist (`R`).
+    Rename(i64),
+    /// Saving the active playback queue as a new playlist (`w`).
+    SaveQueue,
+}
+
+/// Inline text-input state for playlist creation, renaming, and queue saving.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistPrompt {
+    /// Operation to perform on Enter.
+    pub mode: PlaylistPromptMode,
+    /// Current user-entered playlist name.
+    pub buffer: String,
+}
+
 /// Core state tracked by the TUI rendering loop.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TuiState {
@@ -155,6 +175,10 @@ pub struct TuiState {
     pub selected_eq_band: usize,
     /// Optional status text describing an active or completed background library scan.
     pub scan_status: Option<String>,
+    /// Active inline playlist name prompt (create / rename / save queue).
+    pub playlist_prompt: Option<PlaylistPrompt>,
+    /// Transient feedback message shown in the Playlists footer bar.
+    pub playlist_status: Option<String>,
     /// Optional filesystem path where TUI preference changes are persisted.
     config_path: Option<PathBuf>,
 }
@@ -194,6 +218,8 @@ impl TuiState {
             queue_cursor: ListCursor::default(),
             selected_eq_band: 0,
             scan_status: None,
+            playlist_prompt: None,
+            playlist_status: None,
             config_path: None,
         }
     }
@@ -442,10 +468,23 @@ impl TuiState {
         controller: &PlaybackController,
     ) -> Result<(), AudioError> {
         let result = match action {
+            TuiAction::QueueAddSelected if self.active_section == NavSection::Playlists => {
+                if self.library.playlist_pane == PlaylistFocusPane::Tracks {
+                    match self.selected_library_track_path() {
+                        Some(path) => controller.enqueue(path).map(|_| ()),
+                        None => Ok(()),
+                    }
+                } else {
+                    Ok(())
+                }
+            }
             TuiAction::QueueAddSelected => match self.selected_library_track_path() {
                 Some(path) => controller.enqueue(path).map(|_| ()),
                 None => Ok(()),
             },
+            TuiAction::QueueRemoveSelected if self.active_section == NavSection::Playlists => {
+                Ok(())
+            }
             TuiAction::QueueRemoveSelected => match self.selected_queue_index() {
                 Some(index) => controller.remove_from_queue(index).map(|_| ()),
                 None => Ok(()),
@@ -463,12 +502,15 @@ impl TuiState {
                 .set_equalizer_config(self.config.playback.equalizer)
                 .map(|_| ()),
             TuiAction::EqualizerPrevBand | TuiAction::EqualizerNextBand => Ok(()),
+            TuiAction::QueueMoveUp if self.active_section == NavSection::Playlists => Ok(()),
             TuiAction::QueueMoveUp => {
                 self.move_selected_queue_entry(controller, QueueMoveDirection::Up)
             }
+            TuiAction::QueueMoveDown if self.active_section == NavSection::Playlists => Ok(()),
             TuiAction::QueueMoveDown => {
                 self.move_selected_queue_entry(controller, QueueMoveDirection::Down)
             }
+            TuiAction::QueueClear if self.active_section == NavSection::Playlists => Ok(()),
             TuiAction::QueueClear => {
                 if self.queue.is_empty() {
                     Ok(())
@@ -733,19 +775,83 @@ impl TuiState {
                 self.needs_redraw = true;
             }
             TuiAction::SearchInputChar(ch) => {
-                self.search.push_char(ch);
-                self.search.execute_in_memory_search(&self.library);
+                if let Some(prompt) = self.playlist_prompt.as_mut() {
+                    prompt.buffer.push(ch);
+                } else {
+                    self.search.push_char(ch);
+                    self.search.execute_in_memory_search(&self.library);
+                }
                 self.needs_redraw = true;
             }
             TuiAction::SearchInputBackspace => {
-                if self.search.pop_char() {
+                if let Some(prompt) = self.playlist_prompt.as_mut() {
+                    if prompt.buffer.pop().is_some() {
+                        self.needs_redraw = true;
+                    }
+                } else if self.search.pop_char() {
                     self.search.execute_in_memory_search(&self.library);
                     self.needs_redraw = true;
                 }
             }
             TuiAction::SearchExitInput => {
                 self.text_input_active = false;
+                self.playlist_prompt = None;
                 self.needs_redraw = true;
+            }
+            TuiAction::TextInputSubmit => {
+                self.text_input_active = false;
+                self.needs_redraw = true;
+            }
+            TuiAction::PlaylistCreatePrompt => {
+                self.active_section = NavSection::Playlists;
+                self.focus = FocusRegion::MainContent;
+                self.library.playlist_pane = PlaylistFocusPane::Playlists;
+                self.playlist_prompt = Some(PlaylistPrompt {
+                    mode: PlaylistPromptMode::Create,
+                    buffer: String::new(),
+                });
+                self.playlist_status = None;
+                self.text_input_active = true;
+                self.needs_redraw = true;
+            }
+            TuiAction::PlaylistRenamePrompt => {
+                if let Some(pl) = self.library.selected_playlist() {
+                    let id = pl.id;
+                    let name = pl.name.clone();
+                    self.active_section = NavSection::Playlists;
+                    self.focus = FocusRegion::MainContent;
+                    self.library.playlist_pane = PlaylistFocusPane::Playlists;
+                    self.playlist_prompt = Some(PlaylistPrompt {
+                        mode: PlaylistPromptMode::Rename(id),
+                        buffer: name,
+                    });
+                    self.playlist_status = None;
+                    self.text_input_active = true;
+                    self.needs_redraw = true;
+                }
+            }
+            TuiAction::PlaylistSaveQueue => {
+                if self.queue.is_empty() {
+                    self.playlist_status = Some("Queue is empty; nothing to save.".to_string());
+                    self.needs_redraw = true;
+                } else {
+                    self.active_section = NavSection::Playlists;
+                    self.focus = FocusRegion::MainContent;
+                    self.library.playlist_pane = PlaylistFocusPane::Playlists;
+                    self.playlist_prompt = Some(PlaylistPrompt {
+                        mode: PlaylistPromptMode::SaveQueue,
+                        buffer: String::new(),
+                    });
+                    self.playlist_status = None;
+                    self.text_input_active = true;
+                    self.needs_redraw = true;
+                }
+            }
+            TuiAction::PlaylistSwitchPane => {
+                if self.active_section == NavSection::Playlists {
+                    self.library.switch_playlist_pane();
+                    self.needs_redraw = true;
+                }
             }
             TuiAction::CycleTheme => {
                 self.cycle_theme_preset();
@@ -767,7 +873,8 @@ impl TuiState {
                     self.cycle_theme_preset();
                 }
             }
-            TuiAction::TogglePlayPause
+            TuiAction::PlaylistAddTrack
+            | TuiAction::TogglePlayPause
             | TuiAction::NextTrack
             | TuiAction::PreviousTrack
             | TuiAction::SeekBackward
@@ -785,6 +892,199 @@ impl TuiState {
             | TuiAction::RescanLibrary
             | TuiAction::Noop => {}
         }
+    }
+
+    /// Executes playlist persistence, reordering, queue-bridge, and playback mutations
+    /// against `db` and `controller`.
+    pub fn apply_playlist_db_action(
+        &mut self,
+        action: TuiAction,
+        db: &mut LibraryDatabase,
+        controller: &PlaybackController,
+    ) -> Result<(), LibraryError> {
+        match action {
+            TuiAction::TextInputSubmit => {
+                if let Some(prompt) = self.playlist_prompt.take() {
+                    match prompt.mode {
+                        PlaylistPromptMode::Create => {
+                            let created = db.create_playlist(&prompt.buffer)?;
+                            self.library.load_from_database(db)?;
+                            if let Some(pos) = self
+                                .library
+                                .playlists
+                                .iter()
+                                .position(|p| p.id == created.id)
+                            {
+                                self.library.select_index(NavSection::Playlists, pos);
+                                self.library.reload_selected_playlist_tracks(db)?;
+                            }
+                            self.playlist_status =
+                                Some(format!("Created playlist '{}'.", created.name));
+                        }
+                        PlaylistPromptMode::Rename(id) => {
+                            if let Some(renamed) = db.rename_playlist(id, &prompt.buffer)? {
+                                self.library.load_from_database(db)?;
+                                self.playlist_status =
+                                    Some(format!("Renamed playlist to '{}'.", renamed.name));
+                            }
+                        }
+                        PlaylistPromptMode::SaveQueue => {
+                            let queue = TrackQueue::new(self.queue.tracks.clone());
+                            let saved = db.save_queue_as_playlist(&prompt.buffer, &queue)?;
+                            self.library.load_from_database(db)?;
+                            if let Some(pos) =
+                                self.library.playlists.iter().position(|p| p.id == saved.id)
+                            {
+                                self.library.select_index(NavSection::Playlists, pos);
+                                self.library.reload_selected_playlist_tracks(db)?;
+                            }
+                            self.playlist_status = Some(format!(
+                                "Saved queue ({} tracks) to '{}'.",
+                                saved.track_count, saved.name
+                            ));
+                        }
+                    }
+                    self.needs_redraw = true;
+                }
+            }
+            TuiAction::PlaylistAddTrack => {
+                let track_id = if self.active_section == NavSection::Search {
+                    self.search.selected_track().map(|t| t.id)
+                } else {
+                    self.library.selected_track_id(self.active_section)
+                };
+                if let Some(track_id) = track_id {
+                    let target_playlist = self
+                        .library
+                        .selected_playlist()
+                        .or_else(|| self.library.playlists.first())
+                        .cloned();
+                    if let Some(pl) = target_playlist {
+                        db.add_track_to_playlist(pl.id, track_id)?;
+                        self.library.load_from_database(db)?;
+                        self.playlist_status = Some(format!("Added track to '{}'.", pl.name));
+                    } else {
+                        self.playlist_status = Some(
+                            "No playlist exists yet. Press 'N' in Playlists to create one."
+                                .to_string(),
+                        );
+                    }
+                    self.needs_redraw = true;
+                }
+            }
+            TuiAction::QueueRemoveSelected if self.active_section == NavSection::Playlists => {
+                match self.library.playlist_pane {
+                    PlaylistFocusPane::Playlists => {
+                        if let Some(pl) = self.library.selected_playlist().cloned() {
+                            db.delete_playlist(pl.id)?;
+                            self.library.load_from_database(db)?;
+                            self.playlist_status = Some(format!("Deleted playlist '{}'.", pl.name));
+                            self.needs_redraw = true;
+                        }
+                    }
+                    PlaylistFocusPane::Tracks => {
+                        if let (Some(pl), Some(pos)) = (
+                            self.library.selected_playlist().cloned(),
+                            self.library.selected_playlist_track_index(),
+                        ) {
+                            db.remove_track_from_playlist(pl.id, pos)?;
+                            self.library.load_from_database(db)?;
+                            self.playlist_status =
+                                Some(format!("Removed track from '{}'.", pl.name));
+                            self.needs_redraw = true;
+                        }
+                    }
+                }
+            }
+            TuiAction::QueueMoveUp | TuiAction::QueueMoveDown
+                if self.active_section == NavSection::Playlists
+                    && self.library.playlist_pane == PlaylistFocusPane::Tracks =>
+            {
+                if let (Some(pl), Some(pos)) = (
+                    self.library.selected_playlist().cloned(),
+                    self.library.selected_playlist_track_index(),
+                ) {
+                    let target = if action == TuiAction::QueueMoveUp {
+                        pos.checked_sub(1)
+                    } else {
+                        pos.checked_add(1)
+                            .filter(|&i| i < self.library.playlist_tracks.len())
+                    };
+                    if let Some(target) = target {
+                        db.reorder_playlist_track(pl.id, pos, target)?;
+                        self.library.load_from_database(db)?;
+                        self.library.select_index(NavSection::Playlists, target);
+                        self.needs_redraw = true;
+                    }
+                }
+            }
+            TuiAction::QueueAddSelected
+                if self.active_section == NavSection::Playlists
+                    && self.library.playlist_pane == PlaylistFocusPane::Playlists =>
+            {
+                if let Some(pl) = self.library.selected_playlist().cloned() {
+                    let loaded = db.load_playlist_tracks_for_queue(pl.id)?;
+                    let count = loaded.paths.len();
+                    for path in loaded.paths {
+                        let _ = controller.enqueue(path);
+                    }
+                    self.sync_queue(controller.queue_snapshot());
+                    self.playlist_status = Some(format!(
+                        "Enqueued {count} track(s) from '{}'.",
+                        loaded.playlist.name
+                    ));
+                    self.needs_redraw = true;
+                }
+            }
+            TuiAction::SelectOrPlay if self.active_section == NavSection::Playlists => {
+                if let Some(pl) = self.library.selected_playlist().cloned() {
+                    let loaded = db.load_playlist_tracks_for_queue(pl.id)?;
+                    if loaded.paths.is_empty() {
+                        self.playlist_status = Some(format!(
+                            "Playlist '{}' has no playable files on disk.",
+                            loaded.playlist.name
+                        ));
+                    } else {
+                        let start_idx = match self.library.playlist_pane {
+                            PlaylistFocusPane::Playlists => 0,
+                            PlaylistFocusPane::Tracks => self
+                                .library
+                                .selected_playlist_track_index()
+                                .unwrap_or(0)
+                                .min(loaded.paths.len() - 1),
+                        };
+                        let _ = controller.stop();
+                        let _ = controller.clear_queue();
+                        for path in &loaded.paths {
+                            let _ = controller.enqueue(path.clone());
+                        }
+                        let _ = controller.jump_to_queue_index(start_idx);
+                        self.sync_playback(controller.snapshot());
+                        self.sync_queue(controller.queue_snapshot());
+                        self.playlist_status = Some(format!(
+                            "Loaded '{}' ({} playable tracks).",
+                            loaded.playlist.name,
+                            loaded.paths.len()
+                        ));
+                    }
+                    self.needs_redraw = true;
+                }
+            }
+            TuiAction::ListUp
+            | TuiAction::ListDown
+            | TuiAction::ListPageUp
+            | TuiAction::ListPageDown
+            | TuiAction::ListFirst
+            | TuiAction::ListLast
+                if self.active_section == NavSection::Playlists
+                    && self.library.playlist_pane == PlaylistFocusPane::Playlists =>
+            {
+                self.library.reload_selected_playlist_tracks(db)?;
+                self.needs_redraw = true;
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Routes list navigation to the active list view (`Queue`, `Search`, or `LibraryBrowser`).
@@ -1028,6 +1328,11 @@ fn run_tui_loop_with_state_and_db<B: Backend>(
         state.terminal_size = (area.width, area.height);
     }
 
+    let mut playlist_db = LibraryDatabase::open(&db_path).ok();
+    if let Some(db) = playlist_db.as_ref() {
+        let _ = state.library.load_from_database(db);
+    }
+
     let mut active_scan = if state.config.library.scan_on_startup {
         start_tui_scan_if_configured(&mut state, &db_path, false)
     } else {
@@ -1052,6 +1357,12 @@ fn run_tui_loop_with_state_and_db<B: Backend>(
                     let action = state.handle_event(TuiInputEvent::Key(key));
                     if action == TuiAction::RescanLibrary && active_scan.is_none() {
                         active_scan = start_tui_scan_if_configured(&mut state, &db_path, true);
+                    }
+                    if let Some(db) = playlist_db.as_mut()
+                        && let Err(err) = state.apply_playlist_db_action(action, db, controller)
+                    {
+                        state.playlist_status = Some(err.to_string());
+                        state.needs_redraw = true;
                     }
                     // Queue/playback rejections are non-fatal: the next tick
                     // re-synchronizes from the controller's authoritative state.
@@ -1995,5 +2306,161 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         assert_eq!(suppressed, None);
+    }
+
+    #[test]
+    fn playlists_split_view_renders_and_supports_db_workflow_without_conflicts() {
+        use crate::library::NewTrackRecord;
+
+        let mut db = LibraryDatabase::open_in_memory().unwrap();
+        let t1 = db
+            .upsert_track(&NewTrackRecord {
+                source_path: "/music/one.flac".to_string(),
+                title: Some("Track One".to_string()),
+                artist: Some("Artist A".to_string()),
+                album: Some("Album X".to_string()),
+                album_artist: None,
+                artist_id: None,
+                album_id: None,
+                genre: None,
+                duration_ms: Some(180_000),
+                codec: "FLAC".to_string(),
+                sample_rate: Some(44_100),
+                bit_depth: Some(16),
+                channels: Some(2),
+                file_size: 4096,
+                track_number: Some(1),
+                disc_number: Some(1),
+                last_modified: Some(100),
+            })
+            .unwrap();
+        let t2 = db
+            .upsert_track(&NewTrackRecord {
+                source_path: "/music/two.flac".to_string(),
+                title: Some("Track Two".to_string()),
+                artist: Some("Artist B".to_string()),
+                album: Some("Album X".to_string()),
+                album_artist: None,
+                artist_id: None,
+                album_id: None,
+                genre: None,
+                duration_ms: Some(210_000),
+                codec: "FLAC".to_string(),
+                sample_rate: Some(44_100),
+                bit_depth: Some(16),
+                channels: Some(2),
+                file_size: 4096,
+                track_number: Some(2),
+                disc_number: Some(1),
+                last_modified: Some(100),
+            })
+            .unwrap();
+
+        let controller = PlaybackController::new();
+        let mut state = TuiState {
+            terminal_size: (110, 32),
+            ..TuiState::default()
+        };
+        state.library.load_from_database(&db).unwrap();
+
+        // Create playlist via 'z' prompt + Enter
+        let action = state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Char('z'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(action, TuiAction::PlaylistCreatePrompt);
+        assert!(state.text_input_active);
+        for ch in "Chill Mix".chars() {
+            let act = state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+            let _ = state.apply_playlist_db_action(act, &mut db, &controller);
+        }
+        let submit = state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(submit, TuiAction::TextInputSubmit);
+        state
+            .apply_playlist_db_action(submit, &mut db, &controller)
+            .unwrap();
+        assert!(!state.text_input_active);
+        assert_eq!(state.library.playlists.len(), 1);
+        assert_eq!(state.library.playlists[0].name, "Chill Mix");
+
+        // Switch to Library, add both tracks via 'b'
+        state.active_section = NavSection::Library;
+        state.library.select_index(NavSection::Library, 0);
+        let add_act = state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Char('b'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(add_act, TuiAction::PlaylistAddTrack);
+        state
+            .apply_playlist_db_action(add_act, &mut db, &controller)
+            .unwrap();
+        state.library.select_index(NavSection::Library, 1);
+        state
+            .apply_playlist_db_action(TuiAction::PlaylistAddTrack, &mut db, &controller)
+            .unwrap();
+
+        // Render Playlists split view
+        state.active_section = NavSection::Playlists;
+        let rendered = render_to_string(110, 32, &state);
+        assert!(rendered.contains("Saved Playlists"));
+        assert!(rendered.contains("Chill Mix"));
+        assert!(rendered.contains("Tracks — Chill Mix"));
+        assert!(rendered.contains("Track One"));
+        assert!(rendered.contains("Track Two"));
+
+        // Switch to Tracks pane ('o'), move Track Two up ('K'), verify order & remove ('d')
+        let switch = state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Char('o'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(switch, TuiAction::PlaylistSwitchPane);
+        assert_eq!(state.library.playlist_pane, PlaylistFocusPane::Tracks);
+
+        state.library.select_index(NavSection::Playlists, 1);
+        state
+            .apply_playlist_db_action(TuiAction::QueueMoveUp, &mut db, &controller)
+            .unwrap();
+        assert_eq!(state.library.playlist_tracks[0].track.id, t2.id);
+        assert_eq!(state.library.playlist_tracks[1].track.id, t1.id);
+
+        // Rename via 'i'
+        state.library.playlist_pane = PlaylistFocusPane::Playlists;
+        let rename_prompt = state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Char('i'),
+            KeyModifiers::NONE,
+        )));
+        assert_eq!(rename_prompt, TuiAction::PlaylistRenamePrompt);
+        for _ in 0.."Chill Mix".len() {
+            state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+                KeyCode::Backspace,
+                KeyModifiers::NONE,
+            )));
+        }
+        for ch in "Evening".chars() {
+            state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+            )));
+        }
+        let submit_rename = state.handle_event(TuiInputEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        state
+            .apply_playlist_db_action(submit_rename, &mut db, &controller)
+            .unwrap();
+        assert_eq!(state.library.playlists[0].name, "Evening");
+
+        // Delete playlist via 'd'
+        state
+            .apply_playlist_db_action(TuiAction::QueueRemoveSelected, &mut db, &controller)
+            .unwrap();
+        assert!(state.library.playlists.is_empty());
     }
 }
