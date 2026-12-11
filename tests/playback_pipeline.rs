@@ -2047,3 +2047,97 @@ fn maintains_playback_stability_under_concurrent_library_search_eq_and_visualize
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn cue_virtual_track_stops_at_end_offset_and_supports_relative_seeking_during_play_and_pause() {
+    use termwave::audio::{PlaybackSpan, play_local_flac_span_with_controller};
+
+    let path = fixture_path("sine_16bit_44100_stereo.flac");
+    let span = PlaybackSpan::bounded(Duration::from_millis(150), Some(Duration::from_millis(550)));
+    let controller = PlaybackController::new();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let (playing_tx, playing_rx) = std::sync::mpsc::sync_channel::<()>(4);
+
+    let ctrl_worker = controller.clone();
+    let shut_worker = Arc::clone(&shutdown);
+    let handle = thread::spawn(move || {
+        play_local_flac_span_with_controller(path, span, ctrl_worker, shut_worker, |event| {
+            if let PlaybackEvent::StateChanged(PlaybackState::Playing) = event {
+                let _ = playing_tx.try_send(());
+            }
+        })
+    });
+
+    if playing_rx.recv_timeout(Duration::from_secs(3)).is_ok() {
+        let snap = controller.snapshot();
+        assert_eq!(snap.duration, Some(Duration::from_millis(400)));
+
+        // Relative seek while playing (clamped inside 0..=400ms virtual track span).
+        let landed_play = controller.seek(Duration::from_millis(200)).unwrap();
+        assert!(landed_play <= Duration::from_millis(400));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while controller.state() == PlaybackState::Seeking && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Pause and seek backward relative to the CUE track start.
+        if controller.state() == PlaybackState::Playing {
+            controller.pause().unwrap();
+            let landed_pause = controller.seek(Duration::from_millis(100)).unwrap();
+            assert!(landed_pause <= Duration::from_millis(400));
+            let pause_deadline = Instant::now() + Duration::from_secs(2);
+            while controller.state() == PlaybackState::Seeking && Instant::now() < pause_deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if controller.state() == PlaybackState::Paused {
+                controller.resume().unwrap();
+            }
+        }
+    }
+
+    match handle.join().unwrap() {
+        Ok(summary) => {
+            assert_eq!(summary.final_state, PlaybackState::Ended);
+            assert_eq!(summary.stream.duration, Some(Duration::from_millis(400)));
+        }
+        Err(AudioError::NoOutputDevice) => {}
+        Err(other) => panic!("unexpected CUE virtual track playback error: {other}"),
+    }
+}
+
+#[test]
+fn consecutive_cue_tracks_in_same_backing_flac_transition_gaplessly() {
+    use termwave::audio::{PlaybackSpan, play_spanned_playlist_with_controller};
+
+    let path = fixture_path("sine_16bit_44100_stereo.flac");
+    let items = vec![
+        (
+            path.clone(),
+            PlaybackSpan::bounded(Duration::from_millis(100), Some(Duration::from_millis(350))),
+        ),
+        (
+            path,
+            PlaybackSpan::bounded(Duration::from_millis(350), Some(Duration::from_millis(600))),
+        ),
+    ];
+
+    let controller = PlaybackController::new();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut loaded_spans = Vec::new();
+
+    match play_spanned_playlist_with_controller(&items, controller, shutdown, |event| {
+        if let PlaybackEvent::TrackLoaded(info) = event {
+            loaded_spans.push(info.span);
+        }
+    }) {
+        Ok(summary) => {
+            assert_eq!(summary.final_state, PlaybackState::Ended);
+            assert_eq!(loaded_spans.len(), 2);
+            assert_eq!(loaded_spans[0], items[0].1);
+            assert_eq!(loaded_spans[1], items[1].1);
+        }
+        Err(AudioError::NoOutputDevice) => {}
+        Err(other) => panic!("unexpected consecutive CUE track playback error: {other}"),
+    }
+}

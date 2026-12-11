@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use super::playback::{PlaybackController, PlaybackShared};
-use super::seek::{ReadySeek, SeekCoordinator};
+use super::seek::{PlaybackSpan, ReadySeek, SeekCoordinator};
 use super::{AudioError, FlacDecoder};
 
 /// Maximum number of decoded PCM packet buffers kept in flight.
@@ -23,7 +23,7 @@ enum ChunkSendOutcome {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_decoder_worker(
+pub(crate) fn spawn_decoder_worker_with_span(
     mut decoder: FlacDecoder,
     tx: SyncSender<Vec<f32>>,
     recycle_tx: SyncSender<Vec<f32>>,
@@ -33,10 +33,39 @@ pub(crate) fn spawn_decoder_worker(
     shared_error: Arc<Mutex<Option<AudioError>>>,
     seek_coordinator: Arc<SeekCoordinator>,
     playback_shared: Arc<PlaybackShared>,
+    span: PlaybackSpan,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
         let mut active_tx = Some(tx);
         let mut active_generation: u64 = 0;
+
+        let stream_info = decoder.stream_info();
+        let channels = (stream_info.channels as usize).max(1);
+        let sample_rate = stream_info.sample_rate as u128;
+        let duration_to_frames =
+            |d: Duration| -> u64 { ((d.as_nanos() * sample_rate) / 1_000_000_000) as u64 };
+        let end_frame_limit = span.end_offset.map(duration_to_frames);
+        let mut current_frame: u64 = 0;
+
+        if !span.start_offset.is_zero() {
+            match decoder.seek(span.start_offset) {
+                Ok(landed) => {
+                    current_frame = duration_to_frames(landed);
+                }
+                Err(err) => {
+                    tracing::error!(
+                        error = %crate::logging::redact_sensitive_text(&err.to_string()),
+                        "decoder worker failed seeking to span start offset"
+                    );
+                    if let Ok(mut slot) = shared_error.lock() {
+                        *slot = Some(err);
+                    }
+                    active_tx.take();
+                    playback_shared.state_changed.notify_all();
+                    return;
+                }
+            }
+        }
 
         while !stop_decoder.load(Ordering::Acquire) {
             if let Some((generation, target)) = seek_coordinator.take_pending_seek() {
@@ -44,6 +73,7 @@ pub(crate) fn spawn_decoder_worker(
                 active_generation = generation;
                 match decoder.seek(target) {
                     Ok(landed_position) => {
+                        current_frame = duration_to_frames(landed_position);
                         let (new_tx, new_rx) =
                             mpsc::sync_channel::<Vec<f32>>(PACKET_CHANNEL_CAPACITY);
                         let new_done = Arc::new(AtomicBool::new(false));
@@ -73,28 +103,60 @@ pub(crate) fn spawn_decoder_worker(
             }
 
             if let Some(sender) = active_tx.as_ref() {
+                if let Some(limit) = end_frame_limit
+                    && current_frame >= limit
+                {
+                    decoder_done.store(true, Ordering::Release);
+                    active_tx.take();
+                    playback_shared.state_changed.notify_all();
+                    continue;
+                }
+
                 match decoder.decode_next() {
                     Ok(Some(samples)) => {
-                        // Reuse returned chunk capacities so steady-state decoding
-                        // performs zero heap allocations per FLAC packet.
-                        let mut chunk = match recycle_rx.try_recv() {
-                            Ok(mut reused) => {
-                                reused.clear();
-                                reused
+                        let frames_in_packet = (samples.len() / channels) as u64;
+                        let (slice, reached_span_end) = match end_frame_limit {
+                            Some(limit)
+                                if current_frame.saturating_add(frames_in_packet) >= limit =>
+                            {
+                                let remaining_frames = limit.saturating_sub(current_frame) as usize;
+                                let sample_limit =
+                                    remaining_frames.saturating_mul(channels).min(samples.len());
+                                (&samples[..sample_limit], true)
                             }
-                            Err(_) => Vec::with_capacity(samples.len()),
+                            _ => (samples, false),
                         };
-                        chunk.extend_from_slice(samples);
-                        match send_chunk_or_interrupt(
-                            sender,
-                            chunk,
-                            &stop_decoder,
-                            &seek_coordinator,
-                            active_generation,
-                        ) {
-                            ChunkSendOutcome::Sent => {}
-                            ChunkSendOutcome::SeekRequested => continue,
-                            ChunkSendOutcome::Stopped => break,
+                        current_frame =
+                            current_frame.saturating_add((slice.len() / channels) as u64);
+
+                        if !slice.is_empty() {
+                            // Reuse returned chunk capacities so steady-state decoding
+                            // performs zero heap allocations per FLAC packet.
+                            let mut chunk = match recycle_rx.try_recv() {
+                                Ok(mut reused) => {
+                                    reused.clear();
+                                    reused
+                                }
+                                Err(_) => Vec::with_capacity(slice.len()),
+                            };
+                            chunk.extend_from_slice(slice);
+                            match send_chunk_or_interrupt(
+                                sender,
+                                chunk,
+                                &stop_decoder,
+                                &seek_coordinator,
+                                active_generation,
+                            ) {
+                                ChunkSendOutcome::Sent => {}
+                                ChunkSendOutcome::SeekRequested => continue,
+                                ChunkSendOutcome::Stopped => break,
+                            }
+                        }
+
+                        if reached_span_end {
+                            decoder_done.store(true, Ordering::Release);
+                            active_tx.take();
+                            playback_shared.state_changed.notify_all();
                         }
                     }
                     Ok(None) => {

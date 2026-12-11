@@ -415,6 +415,7 @@ mod tests {
                 fallback_reason: None,
             },
             metadata,
+            span: crate::audio::PlaybackSpan::default(),
         });
         snap
     }

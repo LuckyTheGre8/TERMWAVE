@@ -58,8 +58,9 @@ pub use output::{
 pub use playback::{
     PlaybackController, PlaybackEvent, PlaybackSnapshot, PlaybackSummary, PlaybackTrackInfo,
     QueueSnapshot, play_http_flac, play_http_flac_with_controller, play_local_flac,
-    play_local_flac_with_controller, play_local_playlist, play_local_playlist_with_controller,
-    play_network_flac, play_network_flac_with_controller,
+    play_local_flac_span_with_controller, play_local_flac_with_controller, play_local_playlist,
+    play_local_playlist_with_controller, play_network_flac, play_network_flac_with_controller,
+    play_spanned_playlist_with_controller,
 };
 pub use preload::PreloadedTrack;
 pub use queue::TrackQueue;
@@ -67,6 +68,7 @@ pub use replay_gain::{
     MAX_PREAMP_DB, MIN_PREAMP_DB, ReplayGainConfig, ReplayGainMode, ReplayGainResult,
     compute_replay_gain, db_to_linear, linear_to_db, validate_preamp_db,
 };
+pub use seek::PlaybackSpan;
 pub use source::{
     AudioSource, BoxedAudioSourceMediaBridge, LocalFileSource, MemoryAudioSource,
     NonSeekableSource, SeekBehavior, SourceCapabilities, SourceDescriptor, SourceKind,

@@ -17,9 +17,10 @@ use rodio::{ChannelCount, Player, SampleRate};
 
 use super::channel_source::{ChannelAudioSource, SharedEqualizerState};
 pub use super::preload::PreloadedTrack;
+pub use super::seek::PlaybackSpan;
 use super::seek::SeekCoordinator;
 use super::worker::{
-    PACKET_CHANNEL_CAPACITY, POLL_INTERVAL, join_decoder_worker, spawn_decoder_worker,
+    PACKET_CHANNEL_CAPACITY, POLL_INTERVAL, join_decoder_worker, spawn_decoder_worker_with_span,
     take_shared_error, wait_for_initial_chunk,
 };
 
@@ -161,6 +162,7 @@ struct ControllerInner {
     state: PlaybackState,
     player: Option<Player>,
     queue: Option<TrackQueue>,
+    queue_spans: Vec<PlaybackSpan>,
     preloaded_next: Option<PreloadedTrack>,
     track_info: Option<PlaybackTrackInfo>,
     last_error: Option<String>,
@@ -886,13 +888,27 @@ impl PlaybackController {
     /// Creates a new queue if none is attached yet, which is how an empty player
     /// builds a queue before playback starts.
     pub fn enqueue(&self, path: impl Into<PathBuf>) -> Result<usize, AudioError> {
+        self.enqueue_with_span(path, PlaybackSpan::default())
+    }
+
+    /// Appends a track path with an optional bounded [`PlaybackSpan`] (e.g. a CUE track).
+    pub fn enqueue_with_span(
+        &self,
+        path: impl Into<PathBuf>,
+        span: PlaybackSpan,
+    ) -> Result<usize, AudioError> {
         let mut inner = self.lock_inner();
         let index = match inner.queue.as_mut() {
-            Some(queue) => queue.push_back(path),
+            Some(queue) => {
+                let idx = queue.push_back(path);
+                inner.queue_spans.push(span);
+                idx
+            }
             None => {
                 let queue = TrackQueue::new([path.into()]);
                 let index = queue.current_index().unwrap_or(0);
                 inner.queue = Some(queue);
+                inner.queue_spans = vec![span];
                 index
             }
         };
@@ -935,6 +951,9 @@ impl PlaybackController {
             .ok_or_else(|| {
                 AudioError::InvalidState(format!("queue position {index} could not be removed"))
             })?;
+        if index < inner.queue_spans.len() {
+            inner.queue_spans.remove(index);
+        }
 
         inner.preloaded_next = None;
         self.commit_and_notify(inner);
@@ -960,6 +979,10 @@ impl PlaybackController {
         })?;
 
         queue.move_track(from, to)?;
+        if from < inner.queue_spans.len() && to < inner.queue_spans.len() {
+            let span = inner.queue_spans.remove(from);
+            inner.queue_spans.insert(to, span);
+        }
         inner.preloaded_next = None;
         self.commit_and_notify(inner);
         Ok(())
@@ -982,6 +1005,7 @@ impl PlaybackController {
                 "cannot clear the queue: no playback queue attached".to_string(),
             ));
         }
+        inner.queue_spans.clear();
 
         inner.preloaded_next = None;
         inner.track_info = None;
@@ -1308,10 +1332,25 @@ impl PlaybackController {
     }
 
     fn begin_loading_with_queue(&self, queue: TrackQueue) -> Result<(), AudioError> {
+        let len = queue.len();
+        self.begin_loading_with_spanned_queue(queue, vec![PlaybackSpan::default(); len])
+    }
+
+    fn begin_loading_with_spanned_queue(
+        &self,
+        queue: TrackQueue,
+        spans: Vec<PlaybackSpan>,
+    ) -> Result<(), AudioError> {
         let mut inner = self.lock_inner();
         inner.state.transition_to(PlaybackState::Loading)?;
         inner.player = None;
+        let len = queue.len();
         inner.queue = Some(queue);
+        inner.queue_spans = if spans.len() == len {
+            spans
+        } else {
+            vec![PlaybackSpan::default(); len]
+        };
         inner.preloaded_next = None;
         inner.track_info = None;
         inner.last_error = None;
@@ -1332,6 +1371,27 @@ impl PlaybackController {
 
     fn begin_loading(&self) -> Result<(), AudioError> {
         self.begin_loading_with_queue(TrackQueue::new(Vec::new()))
+    }
+
+    pub(crate) fn current_queue_span(&self) -> PlaybackSpan {
+        let inner = self.lock_inner();
+        inner
+            .queue
+            .as_ref()
+            .and_then(|q| q.current_index())
+            .and_then(|idx| inner.queue_spans.get(idx).copied())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn peek_next_span(&self) -> PlaybackSpan {
+        let inner = self.lock_inner();
+        inner
+            .queue
+            .as_ref()
+            .and_then(|q| q.current_index())
+            .and_then(|idx| idx.checked_add(1))
+            .and_then(|next_idx| inner.queue_spans.get(next_idx).copied())
+            .unwrap_or_default()
     }
 
     fn set_loaded_track(&self, info: PlaybackTrackInfo) {
@@ -1644,6 +1704,8 @@ pub struct PlaybackTrackInfo {
     pub output: OutputDeviceInfo,
     /// Extracted track tags and technical stream metadata.
     pub metadata: crate::metadata::TrackMetadata,
+    /// Optional bounded playback span (non-default for CUE virtual tracks).
+    pub span: PlaybackSpan,
 }
 
 impl PlaybackTrackInfo {
@@ -1919,6 +1981,69 @@ pub fn play_local_playlist<P: AsRef<Path>>(
     play_local_playlist_with_controller(tracks, PlaybackController::new(), shutdown, on_event)
 }
 
+/// Plays a single bounded span (e.g., a CUE virtual track) from a local FLAC file.
+pub fn play_local_flac_span_with_controller(
+    path: impl AsRef<Path>,
+    span: PlaybackSpan,
+    controller: PlaybackController,
+    shutdown: Arc<AtomicBool>,
+    on_event: impl FnMut(PlaybackEvent),
+) -> Result<PlaybackSummary, AudioError> {
+    play_spanned_playlist_with_controller(
+        &[(path.as_ref().to_path_buf(), span)],
+        controller,
+        shutdown,
+        on_event,
+    )
+}
+
+/// Plays a sequence of `(path, PlaybackSpan)` entries (supporting consecutive CUE tracks)
+/// through a shared [`PlaybackController`].
+pub fn play_spanned_playlist_with_controller(
+    items: &[(PathBuf, PlaybackSpan)],
+    controller: PlaybackController,
+    shutdown: Arc<AtomicBool>,
+    mut on_event: impl FnMut(PlaybackEvent),
+) -> Result<PlaybackSummary, AudioError> {
+    let paths: Vec<PathBuf> = items.iter().map(|(p, _)| p.clone()).collect();
+    let spans: Vec<PlaybackSpan> = items.iter().map(|(_, s)| *s).collect();
+    let queue = TrackQueue::new(paths);
+    if queue.is_empty() {
+        return Err(AudioError::InvalidState(
+            "cannot start playback with an empty track list".to_string(),
+        ));
+    }
+
+    controller.begin_loading_with_spanned_queue(queue, spans)?;
+
+    let mut shared_output = None;
+
+    loop {
+        let _ = controller.take_track_switch();
+        let Some(track_path) = controller.current_queue_track() else {
+            return Err(AudioError::InvalidState(
+                "playback queue has no active track".to_string(),
+            ));
+        };
+
+        let preloaded = controller.take_preloaded_track_if_matches(&track_path);
+
+        match play_single_queue_track(
+            &track_path,
+            preloaded,
+            &controller,
+            &shutdown,
+            &mut shared_output,
+            &mut on_event,
+        )? {
+            TrackWaitOutcome::SwitchTrack => continue,
+            TrackWaitOutcome::Stopped(summary) | TrackWaitOutcome::Ended(summary) => {
+                return Ok(summary);
+            }
+        }
+    }
+}
+
 /// Plays a sequence of local FLAC files using a caller-supplied [`PlaybackController`].
 ///
 /// Supports track navigation (`next_track`, `previous_track`), bounded playback history,
@@ -2182,12 +2307,17 @@ fn play_decoded_track(
         return Ok(TrackWaitOutcome::SwitchTrack);
     }
 
+    let span = controller.current_queue_span();
+    let mut stream_info = stream_info;
+    stream_info.duration = span.virtual_duration(stream_info.duration);
+
     let track_info = PlaybackTrackInfo {
         file: validated,
         source: source_desc,
         stream: stream_info.clone(),
         output: output_info.clone(),
         metadata,
+        span,
     };
     controller.set_loaded_track(track_info.clone());
     on_event(PlaybackEvent::TrackLoaded(track_info));
@@ -2195,8 +2325,10 @@ fn play_decoded_track(
     let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(PACKET_CHANNEL_CAPACITY);
     let stop_decoder = Arc::new(AtomicBool::new(false));
     let decoder_done = Arc::new(AtomicBool::new(false));
-    let seek_coordinator = Arc::new(SeekCoordinator::new());
-    controller.set_track_seek_context(decoder.seek_capabilities(), Arc::clone(&seek_coordinator));
+    let seek_coordinator = Arc::new(SeekCoordinator::with_span(span));
+    let mut caps = decoder.seek_capabilities();
+    caps.duration = stream_info.duration;
+    controller.set_track_seek_context(caps, Arc::clone(&seek_coordinator));
 
     if !controller.attach_stop_signal(Arc::clone(&stop_decoder)) || shutdown.load(Ordering::Acquire)
     {
@@ -2218,7 +2350,7 @@ fn play_decoded_track(
     }
 
     let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<f32>>(PACKET_CHANNEL_CAPACITY * 2);
-    let decoder_handle = spawn_decoder_worker(
+    let decoder_handle = spawn_decoder_worker_with_span(
         decoder,
         tx,
         recycle_tx.clone(),
@@ -2228,6 +2360,7 @@ fn play_decoded_track(
         Arc::clone(&shared_error),
         Arc::clone(&seek_coordinator),
         Arc::clone(&controller.shared),
+        span,
     );
 
     let first_chunk = match wait_for_initial_chunk(
@@ -2362,10 +2495,12 @@ fn try_prepare_gapless_next(
         return None;
     }
 
+    let next_span = controller.peek_next_span();
     let file = preloaded.file;
     let source_desc = preloaded.source;
     let decoder = preloaded.decoder;
-    let stream_info = preloaded.stream_info;
+    let mut stream_info = preloaded.stream_info;
+    stream_info.duration = next_span.virtual_duration(stream_info.duration);
     let metadata = preloaded.metadata;
 
     let channels = NonZeroU16::new(stream_info.channels)?;
@@ -2374,10 +2509,10 @@ fn try_prepare_gapless_next(
     let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(PACKET_CHANNEL_CAPACITY);
     let stop_decoder = Arc::new(AtomicBool::new(false));
     let decoder_done = Arc::new(AtomicBool::new(false));
-    let seek_coordinator = Arc::new(SeekCoordinator::new());
+    let seek_coordinator = Arc::new(SeekCoordinator::with_span(next_span));
 
     let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<f32>>(PACKET_CHANNEL_CAPACITY * 2);
-    let decoder_handle = spawn_decoder_worker(
+    let decoder_handle = spawn_decoder_worker_with_span(
         decoder,
         tx,
         recycle_tx.clone(),
@@ -2387,6 +2522,7 @@ fn try_prepare_gapless_next(
         Arc::clone(shared_error),
         Arc::clone(&seek_coordinator),
         Arc::clone(&controller.shared),
+        next_span,
     );
 
     let first_chunk = match wait_for_initial_chunk(
@@ -2430,6 +2566,7 @@ fn try_prepare_gapless_next(
         stream: stream_info.clone(),
         output: output_info.clone(),
         metadata,
+        span: next_span,
     };
 
     Some(QueuedGaplessTrack {
