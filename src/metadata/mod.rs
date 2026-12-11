@@ -5,6 +5,7 @@
 //! properties.
 
 pub mod artwork;
+pub mod cue;
 
 use std::fs::File;
 use std::io::{Read, Seek};
@@ -22,6 +23,10 @@ pub use artwork::{
     DEFAULT_MAX_ARTWORK_BYTES, EmbeddedArtwork, TerminalArtwork, TerminalArtworkLayout,
     extract_artwork, extract_artwork_from_reader, extract_artwork_or_none, parse_image_dimensions,
     render_placeholder_lines,
+};
+pub use cue::{
+    CD_FRAMES_PER_SECOND, CueSheet, CueTrack, MAX_CUE_FILE_BYTES, MAX_CUE_LINES, parse_cue_file,
+    parse_cue_str, parse_cue_str_with_options, parse_cue_timestamp,
 };
 
 /// Errors produced during metadata or embedded artwork extraction.
