@@ -5,7 +5,6 @@
 //! inaccessible subdirectories, and supports background execution so it never
 //! blocks the playback engine.
 
-use std::fmt;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -18,43 +17,8 @@ use walkdir::WalkDir;
 
 use super::LibraryError;
 
-/// FLAC stream marker magic bytes (`"fLaC"`).
-const FLAC_MAGIC: &[u8; 4] = b"fLaC";
-
 /// Supported audio container formats recognized by library scanning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ScannedAudioFormat {
-    /// Free Lossless Audio Codec (`.flac`).
-    Flac,
-}
-
-impl ScannedAudioFormat {
-    /// Identifies a supported audio format from a file path's extension
-    /// (case-insensitive). Returns `None` for unsupported or missing extensions.
-    pub fn from_path(path: &Path) -> Option<Self> {
-        let ext = path.extension()?.to_str()?;
-        if ext.eq_ignore_ascii_case("flac") {
-            Some(Self::Flac)
-        } else {
-            None
-        }
-    }
-
-    /// Canonical lowercase extension without a leading dot.
-    pub const fn extension(self) -> &'static str {
-        match self {
-            Self::Flac => "flac",
-        }
-    }
-}
-
-impl fmt::Display for ScannedAudioFormat {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Flac => f.write_str("FLAC"),
-        }
-    }
-}
+pub type ScannedAudioFormat = crate::audio::AudioFormat;
 
 /// Configuration controlling recursive music library directory scanning.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -398,12 +362,17 @@ fn has_valid_magic_header(path: &Path, format: ScannedAudioFormat) -> bool {
     let Ok(mut file) = File::open(path) else {
         return false;
     };
-    match format {
-        ScannedAudioFormat::Flac => {
-            let mut magic = [0u8; 4];
-            file.read_exact(&mut magic).is_ok() && &magic == FLAC_MAGIC
+    let mut header = [0u8; 12];
+    let mut total = 0;
+    while total < header.len() {
+        match file.read(&mut header[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
         }
     }
+    format.has_valid_magic_prefix(&header[..total])
 }
 
 #[cfg(test)]

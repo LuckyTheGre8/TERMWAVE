@@ -13,18 +13,109 @@ use super::AudioError;
 /// FLAC stream marker magic bytes (`"fLaC"`).
 const FLAC_MAGIC: &[u8; 4] = b"fLaC";
 
-/// Supported audio container formats recognized by file validation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Supported audio container formats recognized by file validation and scanning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AudioFormat {
     /// Free Lossless Audio Codec (`.flac`).
     Flac,
+    /// Waveform Audio File Format (`.wav`).
+    Wav,
+    /// Audio Interchange File Format (`.aiff`, `.aif`, `.aifc`).
+    Aiff,
+    /// MPEG Layer III Audio (`.mp3`).
+    Mp3,
+    /// Ogg Vorbis (`.ogg`, `.oga`).
+    OggVorbis,
+    /// Apple Lossless Audio Codec (`.alac`, `.m4a`).
+    Alac,
+    /// Advanced Audio Coding (`.aac`, `.m4a`).
+    Aac,
+}
+
+impl AudioFormat {
+    /// Identifies a supported audio format from a file extension without allocating.
+    pub fn from_extension(ext: &str) -> Option<Self> {
+        if ext.eq_ignore_ascii_case("flac") {
+            Some(Self::Flac)
+        } else if ext.eq_ignore_ascii_case("wav") || ext.eq_ignore_ascii_case("wave") {
+            Some(Self::Wav)
+        } else if ext.eq_ignore_ascii_case("aiff")
+            || ext.eq_ignore_ascii_case("aif")
+            || ext.eq_ignore_ascii_case("aifc")
+        {
+            Some(Self::Aiff)
+        } else if ext.eq_ignore_ascii_case("mp3") {
+            Some(Self::Mp3)
+        } else if ext.eq_ignore_ascii_case("ogg") || ext.eq_ignore_ascii_case("oga") {
+            Some(Self::OggVorbis)
+        } else if ext.eq_ignore_ascii_case("alac") {
+            Some(Self::Alac)
+        } else if ext.eq_ignore_ascii_case("aac") || ext.eq_ignore_ascii_case("m4a") {
+            Some(Self::Aac)
+        } else {
+            None
+        }
+    }
+
+    /// Identifies a supported audio format from a file path's extension without allocating.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        path.extension()
+            .and_then(|value| value.to_str())
+            .and_then(Self::from_extension)
+    }
+
+    /// Canonical lowercase extension without a leading dot.
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Flac => "flac",
+            Self::Wav => "wav",
+            Self::Aiff => "aiff",
+            Self::Mp3 => "mp3",
+            Self::OggVorbis => "ogg",
+            Self::Alac => "alac",
+            Self::Aac => "aac",
+        }
+    }
+
+    /// Returns `true` if `header` begins with a valid container magic signature for `self`.
+    pub fn has_valid_magic_prefix(self, header: &[u8]) -> bool {
+        match self {
+            Self::Flac => header.len() >= FLAC_MAGIC.len() && &header[..4] == FLAC_MAGIC,
+            Self::Wav => header.len() >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WAVE",
+            Self::Aiff => {
+                header.len() >= 12
+                    && &header[..4] == b"FORM"
+                    && (&header[8..12] == b"AIFF" || &header[8..12] == b"AIFC")
+            }
+            Self::Mp3 => {
+                (header.len() >= 3 && &header[..3] == b"ID3")
+                    || (header.len() >= 2
+                        && header[0] == 0xFF
+                        && (header[1] & 0xE0) == 0xE0
+                        && (header[1] & 0x06) != 0x00)
+            }
+            Self::OggVorbis => header.len() >= 4 && &header[..4] == b"OggS",
+            Self::Alac => header.len() >= 8 && &header[4..8] == b"ftyp",
+            Self::Aac => {
+                (header.len() >= 8 && &header[4..8] == b"ftyp")
+                    || (header.len() >= 2 && header[0] == 0xFF && (header[1] & 0xF0) == 0xF0)
+            }
+        }
+    }
 }
 
 impl fmt::Display for AudioFormat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Flac => f.write_str("FLAC"),
-        }
+        let label = match self {
+            Self::Flac => "FLAC",
+            Self::Wav => "WAV",
+            Self::Aiff => "AIFF",
+            Self::Mp3 => "MP3",
+            Self::OggVorbis => "OGG",
+            Self::Alac => "ALAC",
+            Self::Aac => "AAC",
+        };
+        f.write_str(label)
     }
 }
 
@@ -89,17 +180,18 @@ fn validate_path_syntax(path: &Path) -> Result<(), AudioError> {
 
 /// Detects the expected audio format from the file extension without allocating.
 fn detect_format_by_extension(path: &Path) -> Result<AudioFormat, AudioError> {
-    let ext = path.extension().and_then(|value| value.to_str());
+    if let Some(format) = AudioFormat::from_path(path) {
+        return Ok(format);
+    }
 
-    match ext {
-        Some(value) if value.eq_ignore_ascii_case("flac") => Ok(AudioFormat::Flac),
+    match path.extension().and_then(|value| value.to_str()) {
         Some(other) => Err(AudioError::UnsupportedFormat {
             path: path.to_path_buf(),
-            reason: format!("extension '.{other}' is not supported (supported: .flac)"),
+            reason: format!("extension '.{other}' is not supported"),
         }),
         None => Err(AudioError::UnsupportedFormat {
             path: path.to_path_buf(),
-            reason: "missing file extension (supported: .flac)".to_string(),
+            reason: "missing file extension".to_string(),
         }),
     }
 }
@@ -108,19 +200,21 @@ fn detect_format_by_extension(path: &Path) -> Result<AudioFormat, AudioError> {
 fn verify_readable_header(path: &Path, format: AudioFormat) -> Result<(), AudioError> {
     let mut file = File::open(path).map_err(|err| map_io_error(path, "open", err))?;
 
-    let mut header = [0_u8; 4];
+    let mut header = [0_u8; 12];
     let bytes_read = read_header_prefix(&mut file, &mut header)
         .map_err(|err| map_io_error(path, "read", err))?;
 
-    match format {
-        AudioFormat::Flac => {
-            if bytes_read < FLAC_MAGIC.len() || &header != FLAC_MAGIC {
-                return Err(AudioError::UnsupportedFormat {
-                    path: path.to_path_buf(),
-                    reason: "file does not begin with a valid 'fLaC' stream marker".to_string(),
-                });
+    if !format.has_valid_magic_prefix(&header[..bytes_read]) {
+        let reason = match format {
+            AudioFormat::Flac => {
+                "file does not begin with a valid 'fLaC' stream marker".to_string()
             }
-        }
+            other => format!("file does not begin with a valid {other} container signature"),
+        };
+        return Err(AudioError::UnsupportedFormat {
+            path: path.to_path_buf(),
+            reason,
+        });
     }
 
     Ok(())
@@ -256,16 +350,16 @@ mod tests {
     fn rejects_unsupported_extension_and_missing_extension() {
         let dir = TempDirGuard::new("unsupported_ext");
         let txt = dir.write_file("notes.txt", b"hello world");
-        let mp3 = dir.write_file("song.mp3", b"ID3\x03\x00");
+        let wma = dir.write_file("song.wma", b"\x30\x26\xB2\x75");
         let no_ext = dir.write_file("README", b"fLaC1234");
 
         let err_txt = validate_audio_file(&txt).unwrap_err();
         assert!(matches!(err_txt, AudioError::UnsupportedFormat { .. }));
         assert!(err_txt.to_string().contains(".txt"));
 
-        let err_mp3 = validate_audio_file(&mp3).unwrap_err();
-        assert!(matches!(err_mp3, AudioError::UnsupportedFormat { .. }));
-        assert!(err_mp3.to_string().contains(".mp3"));
+        let err_wma = validate_audio_file(&wma).unwrap_err();
+        assert!(matches!(err_wma, AudioError::UnsupportedFormat { .. }));
+        assert!(err_wma.to_string().contains(".wma"));
 
         let err_no_ext = validate_audio_file(&no_ext).unwrap_err();
         assert!(matches!(err_no_ext, AudioError::UnsupportedFormat { .. }));
@@ -393,5 +487,68 @@ mod tests {
         let timed_out = map_io_error(path, "read", std::io::Error::from(ErrorKind::TimedOut));
         assert!(matches!(timed_out, AudioError::InvalidPath { .. }));
         assert!(timed_out.to_string().contains("failed to read file"));
+    }
+
+    #[test]
+    fn validates_multi_codec_magic_signatures_and_rejects_spoofed_containers() {
+        let dir = TempDirGuard::new("multi_codec_magic");
+
+        let cases: &[(&str, AudioFormat, &[u8])] = &[
+            ("sample.flac", AudioFormat::Flac, b"fLaC\x00\x00\x00\x22"),
+            (
+                "sample.wav",
+                AudioFormat::Wav,
+                b"RIFF\x24\x00\x00\x00WAVEfmt ",
+            ),
+            (
+                "sample.aiff",
+                AudioFormat::Aiff,
+                b"FORM\x00\x00\x00\x10AIFF",
+            ),
+            (
+                "sample.aifc",
+                AudioFormat::Aiff,
+                b"FORM\x00\x00\x00\x10AIFC",
+            ),
+            (
+                "sample_id3.mp3",
+                AudioFormat::Mp3,
+                b"ID3\x03\x00\x00\x00\x00",
+            ),
+            ("sample_sync.mp3", AudioFormat::Mp3, b"\xFF\xFB\x90\x00"),
+            ("sample.ogg", AudioFormat::OggVorbis, b"OggS\x00\x02"),
+            (
+                "sample.alac",
+                AudioFormat::Alac,
+                b"\x00\x00\x00\x18ftypM4A ",
+            ),
+            ("sample.m4a", AudioFormat::Aac, b"\x00\x00\x00\x18ftypM4A "),
+            ("sample.aac", AudioFormat::Aac, b"\xFF\xF1\x50\x80"),
+        ];
+
+        for (name, expected_fmt, bytes) in cases {
+            let path = dir.write_file(name, bytes);
+            let validated = validate_audio_file(&path).expect("valid container header");
+            assert_eq!(validated.format, *expected_fmt);
+        }
+
+        // Spoofed/disguised extensions must be rejected cleanly.
+        let fake_wav = dir.write_file("disguised.wav", b"fLaC\x00\x00\x00\x22\x00\x00\x00\x00");
+        assert!(matches!(
+            validate_audio_file(&fake_wav),
+            Err(AudioError::UnsupportedFormat { .. })
+        ));
+
+        let fake_mp3 = dir.write_file("disguised.mp3", b"NOT_AUDIO_BYTES");
+        assert!(matches!(
+            validate_audio_file(&fake_mp3),
+            Err(AudioError::UnsupportedFormat { .. })
+        ));
+
+        let fake_ogg = dir.write_file("disguised.ogg", b"RIFF\x00\x00\x00\x00WAVE");
+        assert!(matches!(
+            validate_audio_file(&fake_ogg),
+            Err(AudioError::UnsupportedFormat { .. })
+        ));
     }
 }

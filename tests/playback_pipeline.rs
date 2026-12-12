@@ -1543,15 +1543,15 @@ fn rejects_unsupported_extensions_and_non_flac_magic_files() {
     let _ = fs::remove_dir_all(&temp_dir);
     fs::create_dir_all(&temp_dir).expect("create temp dir");
 
-    let mp3_path = temp_dir.join("song.mp3");
+    let wma_path = temp_dir.join("song.wma");
     let no_ext_path = temp_dir.join("RAW_AUDIO");
     let fake_flac_path = temp_dir.join("spoofed.flac");
 
-    fs::write(&mp3_path, b"ID3\x03\x00fake mp3 bytes").unwrap();
+    fs::write(&wma_path, b"\x30\x26\xB2\x75fake wma bytes").unwrap();
     fs::write(&no_ext_path, b"fLaC\x00\x00\x00\x22payload").unwrap();
     fs::write(&fake_flac_path, b"RIFF\x00\x00\x00\x00WAVEfmt ").unwrap();
 
-    for bad_path in [&mp3_path, &no_ext_path, &fake_flac_path] {
+    for bad_path in [&wma_path, &no_ext_path, &fake_flac_path] {
         let controller = PlaybackController::new();
         let shutdown = Arc::new(AtomicBool::new(false));
         let err = play_local_flac_with_controller(bad_path, controller.clone(), shutdown, |_| {})
