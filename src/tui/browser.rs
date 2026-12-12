@@ -452,6 +452,7 @@ mod tests {
                 track_number: Some(1),
                 disc_number: Some(1),
                 last_modified: Some(100),
+                ..Default::default()
             })
             .unwrap();
 
@@ -474,6 +475,7 @@ mod tests {
                 track_number: Some(1),
                 disc_number: Some(1),
                 last_modified: Some(101),
+                ..Default::default()
             })
             .unwrap();
 

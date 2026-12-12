@@ -1070,6 +1070,7 @@ fn run_playlist_action(args: &PlaylistArgs) -> anyhow::Result<String> {
                     track_number: None,
                     disc_number: None,
                     last_modified: None,
+                    ..Default::default()
                 })?;
                 track_ids.push(inserted.id);
             }

@@ -348,6 +348,7 @@ mod tests {
             track_number: None,
             disc_number: None,
             last_modified: Some(100),
+            ..Default::default()
         })
         .unwrap()
         .id

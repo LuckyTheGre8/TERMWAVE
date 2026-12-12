@@ -95,7 +95,8 @@ impl LibraryDatabase {
             "SELECT t.id, t.source_path, t.title, t.artist, t.album, t.album_artist,
                     t.artist_id, t.album_id, t.genre, t.duration_ms, t.codec,
                     t.sample_rate, t.bit_depth, t.channels, t.file_size,
-                    t.track_number, t.disc_number, t.date_added, t.last_modified
+                    t.track_number, t.disc_number, t.date_added, t.last_modified,
+                    t.source_file_path, t.track_start_ms, t.track_end_ms
              FROM tracks t
              WHERE (
                  (?1 != '' AND t.id IN (SELECT rowid FROM tracks_fts WHERE tracks_fts MATCH ?1))
@@ -292,6 +293,7 @@ mod tests {
                 track_number: Some(6),
                 disc_number: Some(1),
                 last_modified: Some(100),
+                ..Default::default()
             },
             NewTrackRecord {
                 source_path: "/music/beat_it.flac".to_string(),
@@ -311,6 +313,7 @@ mod tests {
                 track_number: Some(5),
                 disc_number: Some(1),
                 last_modified: Some(101),
+                ..Default::default()
             },
             NewTrackRecord {
                 source_path: "/music/one_more_time.flac".to_string(),
@@ -330,6 +333,7 @@ mod tests {
                 track_number: Some(1),
                 disc_number: Some(1),
                 last_modified: Some(102),
+                ..Default::default()
             },
             NewTrackRecord {
                 source_path: "/music/so_what.flac".to_string(),
@@ -349,6 +353,7 @@ mod tests {
                 track_number: Some(1),
                 disc_number: Some(1),
                 last_modified: Some(103),
+                ..Default::default()
             },
         ];
 

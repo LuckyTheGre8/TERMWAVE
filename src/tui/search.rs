@@ -254,6 +254,7 @@ mod tests {
             track_number: Some(6),
             disc_number: Some(1),
             last_modified: Some(100),
+            ..Default::default()
         })
         .unwrap();
         db

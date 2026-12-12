@@ -534,6 +534,7 @@ fn insert_or_update_remote_track(
         track_number: entry.metadata.track_number,
         disc_number: entry.metadata.disc_number,
         last_modified: entry.modified_unix,
+        ..Default::default()
     };
 
     Ok(upsert_track_conn(tx, &new_record)?.id)

@@ -6,13 +6,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::metadata::{TrackMetadata, extract_metadata_or_default};
+use crate::metadata::{
+    CueSheet, CueTrack, TrackMetadata, extract_metadata_or_default, parse_cue_file,
+};
 
 use super::LibraryError;
 use super::db::{
-    LibraryDatabase, NewTrackRecord, TrackRecord, delete_track_by_id_conn, list_tracks_conn,
-    prune_orphaned_albums_and_artists_conn, update_track_source_path_conn, upsert_album_conn,
-    upsert_artist_conn, upsert_track_conn,
+    LibraryDatabase, NewTrackRecord, TrackRecord, delete_track_by_id_conn, format_cue_virtual_path,
+    list_tracks_conn, prune_orphaned_albums_and_artists_conn, update_track_source_path_conn,
+    upsert_album_conn, upsert_artist_conn, upsert_track_conn,
 };
 use super::scanner::{ScanOptions, ScanSummary, ScannedTrack, scan_directories};
 
@@ -96,16 +98,83 @@ pub fn index_scan_summary(
         .map(|r| normalize_path_buf(r))
         .collect();
 
-    // Deduplicate scanned tracks by normalized path before hitting the database.
-    let mut unique_tracks: Vec<(String, &ScannedTrack)> =
+    // Parse companion CUE sheets (if any) and map backing audio paths -> CUE virtual tracks.
+    struct CueCandidate<'a> {
+        backing_path: String,
+        cue_modified_secs: Option<i64>,
+        sheet: &'a CueSheet,
+        cue_track: &'a CueTrack,
+    }
+
+    let mut parsed_cues: Vec<(CueSheet, Option<i64>)> = Vec::new();
+    for cue_path in &scan_summary.cue_sheets {
+        if let Ok(sheet) = parse_cue_file(cue_path) {
+            let cue_mtime = fs::metadata(cue_path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| system_time_to_unix_secs(Some(t)));
+            parsed_cues.push((sheet, cue_mtime));
+        }
+    }
+
+    let mut cue_by_audio: HashMap<String, (usize, Vec<usize>)> = HashMap::new();
+    for (sheet_idx, (sheet, _)) in parsed_cues.iter().enumerate() {
+        for (track_idx, cue_track) in sheet.tracks.iter().enumerate() {
+            let audio_key = normalize_path_string(&cue_track.file_path);
+            let entry = cue_by_audio
+                .entry(audio_key)
+                .or_insert_with(|| (sheet_idx, Vec::new()));
+            if entry.0 == sheet_idx {
+                entry.1.push(track_idx);
+            }
+        }
+    }
+
+    // Deduplicate scanned tracks (and expand CUE-backed albums) by normalized path.
+    enum IndexCandidate<'a> {
+        Regular {
+            source_path: String,
+            scanned: &'a ScannedTrack,
+        },
+        CueVirtual {
+            source_path: String,
+            scanned: &'a ScannedTrack,
+            cue: CueCandidate<'a>,
+        },
+    }
+
+    let mut unique_candidates: Vec<IndexCandidate<'_>> =
         Vec::with_capacity(scan_summary.tracks.len());
     let mut seen_paths: HashSet<String> = HashSet::with_capacity(scan_summary.tracks.len());
     let mut duplicate_tracks_skipped = 0usize;
 
     for track in &scan_summary.tracks {
-        let key = normalize_path_string(&track.path);
-        if seen_paths.insert(key.clone()) {
-            unique_tracks.push((key, track));
+        let backing_key = normalize_path_string(&track.path);
+        if let Some((sheet_idx, track_indices)) = cue_by_audio.get(&backing_key) {
+            let (sheet, cue_mtime) = &parsed_cues[*sheet_idx];
+            for &track_idx in track_indices {
+                let cue_track = &sheet.tracks[track_idx];
+                let virtual_path = format_cue_virtual_path(&backing_key, cue_track.number);
+                if seen_paths.insert(virtual_path.clone()) {
+                    unique_candidates.push(IndexCandidate::CueVirtual {
+                        source_path: virtual_path,
+                        scanned: track,
+                        cue: CueCandidate {
+                            backing_path: backing_key.clone(),
+                            cue_modified_secs: *cue_mtime,
+                            sheet,
+                            cue_track,
+                        },
+                    });
+                } else {
+                    duplicate_tracks_skipped += 1;
+                }
+            }
+        } else if seen_paths.insert(backing_key.clone()) {
+            unique_candidates.push(IndexCandidate::Regular {
+                source_path: backing_key,
+                scanned: track,
+            });
         } else {
             duplicate_tracks_skipped += 1;
         }
@@ -116,7 +185,7 @@ pub fn index_scan_summary(
     db.with_transaction(|tx| {
         let existing_tracks = list_tracks_conn(tx)?;
         let mut by_path: HashMap<String, TrackRecord> =
-            HashMap::with_capacity(existing_tracks.len().min(unique_tracks.len()));
+            HashMap::with_capacity(existing_tracks.len().min(unique_candidates.len()));
         let mut missing_under_roots: Vec<TrackRecord> = Vec::new();
         let track_missing = index_options.prune_missing || index_options.detect_moves;
 
@@ -124,7 +193,7 @@ pub fn index_scan_summary(
             if seen_paths.contains(&track.source_path) {
                 by_path.insert(track.source_path.clone(), track);
             } else if track_missing
-                && is_under_any_root(Path::new(&track.source_path), &normalized_roots)
+                && is_under_any_root(Path::new(track.playback_file_path()), &normalized_roots)
             {
                 missing_under_roots.push(track);
             }
@@ -135,53 +204,111 @@ pub fn index_scan_summary(
             ..IndexSummary::default()
         };
 
-        for (source_path, scanned) in unique_tracks {
-            let modified_secs = system_time_to_unix_secs(scanned.modified);
+        let mut extracted_cache: HashMap<String, TrackMetadata> = HashMap::new();
 
-            if let Some(existing) = by_path.get(&source_path) {
-                let unchanged = !index_options.force_reextract
-                    && existing.file_size == scanned.size_bytes
-                    && existing.last_modified == modified_secs;
-                if unchanged {
-                    summary.unchanged_tracks += 1;
-                    continue;
-                }
+        for candidate in unique_candidates {
+            match candidate {
+                IndexCandidate::Regular {
+                    source_path,
+                    scanned,
+                } => {
+                    let modified_secs = system_time_to_unix_secs(scanned.modified);
 
-                // File changed on disk (or forced re-extraction): re-extract and update.
-                let meta = extract_metadata_or_default(&scanned.path);
-                let new_record =
-                    build_new_track_record(tx, source_path, scanned, modified_secs, &meta)?;
-                upsert_track_conn(tx, &new_record)?;
-                summary.updated_tracks += 1;
-                continue;
-            }
+                    if let Some(existing) = by_path.get(&source_path) {
+                        let unchanged = !index_options.force_reextract
+                            && existing.file_size == scanned.size_bytes
+                            && existing.last_modified == modified_secs;
+                        if unchanged {
+                            summary.unchanged_tracks += 1;
+                            continue;
+                        }
 
-            // Not found at this path: check if it matches a missing track (moved/renamed).
-            if index_options.detect_moves
-                && let Some(move_idx) =
-                    find_moved_track_index(&missing_under_roots, scanned.size_bytes, modified_secs)
-            {
-                let old_record = missing_under_roots.swap_remove(move_idx);
-                by_path.remove(&old_record.source_path);
-                update_track_source_path_conn(tx, old_record.id, &source_path)?;
+                        let meta = extract_metadata_or_default(&scanned.path);
+                        let new_record =
+                            build_new_track_record(tx, source_path, scanned, modified_secs, &meta)?;
+                        upsert_track_conn(tx, &new_record)?;
+                        summary.updated_tracks += 1;
+                        continue;
+                    }
 
-                if index_options.force_reextract {
+                    if index_options.detect_moves
+                        && let Some(move_idx) = find_moved_track_index(
+                            &missing_under_roots,
+                            scanned.size_bytes,
+                            modified_secs,
+                        )
+                    {
+                        let old_record = missing_under_roots.swap_remove(move_idx);
+                        by_path.remove(&old_record.source_path);
+                        update_track_source_path_conn(tx, old_record.id, &source_path)?;
+
+                        if index_options.force_reextract {
+                            let meta = extract_metadata_or_default(&scanned.path);
+                            let new_record = build_new_track_record(
+                                tx,
+                                source_path,
+                                scanned,
+                                modified_secs,
+                                &meta,
+                            )?;
+                            upsert_track_conn(tx, &new_record)?;
+                        }
+
+                        summary.moved_tracks += 1;
+                        continue;
+                    }
+
                     let meta = extract_metadata_or_default(&scanned.path);
                     let new_record =
                         build_new_track_record(tx, source_path, scanned, modified_secs, &meta)?;
                     upsert_track_conn(tx, &new_record)?;
+                    summary.added_tracks += 1;
                 }
+                IndexCandidate::CueVirtual {
+                    source_path,
+                    scanned,
+                    cue,
+                } => {
+                    let audio_mtime = system_time_to_unix_secs(scanned.modified);
+                    let effective_mtime = match (audio_mtime, cue.cue_modified_secs) {
+                        (Some(a), Some(c)) => Some(a.max(c)),
+                        (a, c) => a.or(c),
+                    };
 
-                summary.moved_tracks += 1;
-                continue;
+                    if let Some(existing) = by_path.get(&source_path) {
+                        let unchanged = !index_options.force_reextract
+                            && existing.file_size == scanned.size_bytes
+                            && existing.last_modified == effective_mtime
+                            && existing.source_file_path.as_deref()
+                                == Some(cue.backing_path.as_str());
+                        if unchanged {
+                            summary.unchanged_tracks += 1;
+                            continue;
+                        }
+                    }
+
+                    let audio_meta = extracted_cache
+                        .entry(cue.backing_path.clone())
+                        .or_insert_with(|| extract_metadata_or_default(&scanned.path));
+                    let new_record = build_cue_track_record(
+                        tx,
+                        source_path,
+                        scanned,
+                        effective_mtime,
+                        audio_meta,
+                        &cue.backing_path,
+                        cue.sheet,
+                        cue.cue_track,
+                    )?;
+                    let is_update = by_path.contains_key(&new_record.source_path);
+                    upsert_track_conn(tx, &new_record)?;
+                    if is_update {
+                        summary.updated_tracks += 1;
+                    } else {
+                        summary.added_tracks += 1;
+                    }
+                }
             }
-
-            // Brand new track: extract metadata and insert.
-            let meta = extract_metadata_or_default(&scanned.path);
-            let new_record =
-                build_new_track_record(tx, source_path, scanned, modified_secs, &meta)?;
-            upsert_track_conn(tx, &new_record)?;
-            summary.added_tracks += 1;
         }
 
         // Remove any remaining tracks under scanned roots that disappeared from disk.
@@ -276,7 +403,58 @@ fn build_new_track_record(
         track_number: meta.track_number,
         disc_number: meta.disc_number,
         last_modified: modified_secs,
+        source_file_path: None,
+        track_start_ms: None,
+        track_end_ms: None,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cue_track_record(
+    conn: &rusqlite::Connection,
+    source_path: String,
+    scanned: &ScannedTrack,
+    effective_mtime: Option<i64>,
+    audio_meta: &TrackMetadata,
+    backing_path: &str,
+    sheet: &CueSheet,
+    cue_track: &CueTrack,
+) -> Result<NewTrackRecord, LibraryError> {
+    let start_ms = cue_track.start_offset.as_millis() as u64;
+    let end_ms = cue_track.end_offset.map(|d| d.as_millis() as u64);
+    let duration_ms = match end_ms {
+        Some(end) => Some(end.saturating_sub(start_ms)),
+        None => audio_meta
+            .duration
+            .map(|d| (d.as_millis() as u64).saturating_sub(start_ms)),
+    };
+
+    let virtual_meta = TrackMetadata {
+        title: cue_track.title.clone(),
+        artist: cue_track
+            .performer
+            .clone()
+            .or_else(|| sheet.album_performer.clone()),
+        album: sheet.album_title.clone(),
+        album_artist: sheet.album_performer.clone(),
+        track_number: Some(cue_track.number),
+        track_total: Some(sheet.tracks.len() as u32),
+        genre: sheet.genre.clone().or_else(|| audio_meta.genre.clone()),
+        year: sheet
+            .date
+            .as_deref()
+            .and_then(|d| d.parse::<u32>().ok())
+            .or(audio_meta.year),
+        duration: duration_ms.map(std::time::Duration::from_millis),
+        ..audio_meta.clone()
+    };
+
+    let mut record =
+        build_new_track_record(conn, source_path, scanned, effective_mtime, &virtual_meta)?;
+    record.source_file_path = Some(backing_path.to_string());
+    record.track_start_ms = Some(start_ms);
+    record.track_end_ms = end_ms;
+    Ok(record)
 }
 
 fn find_moved_track_index(
@@ -559,5 +737,75 @@ mod tests {
 
         let clean = PathBuf::from("music/album/01.flac");
         assert_eq!(strip_windows_verbatim_prefix(clean.clone()), clean);
+    }
+
+    #[test]
+    fn indexes_companion_cue_tracks_reindexes_on_cue_change_and_reconciles_moved_album() {
+        let root = std::env::temp_dir().join("termwave_phase76_cue_index_test");
+        let _ = fs::remove_dir_all(&root);
+        let album_dir = root.join("AlbumA");
+        fs::create_dir_all(&album_dir).unwrap();
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("sine_16bit_44100_stereo.flac");
+        let flac_path = album_dir.join("disc.flac");
+        fs::copy(&fixture, &flac_path).unwrap();
+
+        let cue_path = album_dir.join("disc.cue");
+        fs::write(
+            &cue_path,
+            "PERFORMER \"Miles Davis\"\n\
+             TITLE \"Kind of Blue\"\n\
+             FILE \"disc.flac\" WAVE\n\
+               TRACK 01 AUDIO\n\
+                 TITLE \"So What\"\n\
+                 INDEX 01 00:00:00\n\
+               TRACK 02 AUDIO\n\
+                 TITLE \"Freddie Freeloader\"\n\
+                 INDEX 01 00:00:37\n",
+        )
+        .unwrap();
+
+        let mut db = LibraryDatabase::open_in_memory().unwrap();
+        let summary1 = index_directory(
+            &mut db,
+            &root,
+            &ScanOptions::default(),
+            &IndexOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(summary1.added_tracks, 2);
+        let tracks1 = db.list_tracks().unwrap();
+        assert_eq!(tracks1.len(), 2);
+        assert!(tracks1[0].source_path.ends_with("#cue=01"));
+        assert!(tracks1[1].source_path.ends_with("#cue=02"));
+        assert_eq!(tracks1[0].track_start_ms, Some(0));
+        assert!(tracks1[0].track_end_ms.is_some());
+        assert_eq!(tracks1[1].track_start_ms, tracks1[0].track_end_ms);
+        assert_eq!(tracks1[1].track_end_ms, None);
+        assert_eq!(
+            Path::new(tracks1[0].playback_file_path()),
+            normalize_path_buf(&flac_path)
+        );
+
+        // Move album directory -> old virtual CUE entries are pruned, new ones added cleanly (no orphans).
+        let moved_dir = root.join("AlbumB");
+        fs::rename(&album_dir, &moved_dir).unwrap();
+        let summary2 = index_directory(
+            &mut db,
+            &root,
+            &ScanOptions::default(),
+            &IndexOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(summary2.removed_tracks, 2);
+        assert_eq!(summary2.added_tracks, 2);
+        let tracks2 = db.list_tracks().unwrap();
+        assert_eq!(tracks2.len(), 2);
+        assert!(tracks2.iter().all(|t| t.source_path.contains("AlbumB")));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

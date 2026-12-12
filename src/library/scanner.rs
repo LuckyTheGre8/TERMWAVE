@@ -96,6 +96,8 @@ pub struct ScanWarning {
 pub struct ScanSummary {
     /// Discovered supported audio tracks sorted deterministically by path.
     pub tracks: Vec<ScannedTrack>,
+    /// Discovered companion `.cue` sheet paths sorted deterministically.
+    pub cue_sheets: Vec<PathBuf>,
     /// Total number of regular files visited.
     pub visited_files: usize,
     /// Number of files ignored (unsupported format, hidden, or zero-byte).
@@ -289,6 +291,15 @@ where
             summary.visited_files += 1;
             progress.visited_files.fetch_add(1, Ordering::Relaxed);
 
+            if path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("cue"))
+            {
+                summary.cue_sheets.push(entry.into_path());
+                continue;
+            }
+
             let Some(format) = ScannedAudioFormat::from_path(path) else {
                 summary.ignored_files += 1;
                 continue;
@@ -334,6 +345,7 @@ where
     }
 
     summary.tracks.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    summary.cue_sheets.sort_unstable();
     progress.finished.store(true, Ordering::Release);
     Ok(summary)
 }

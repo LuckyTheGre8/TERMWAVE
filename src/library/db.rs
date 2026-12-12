@@ -158,6 +158,18 @@ const MIGRATIONS: &[Migration] = &[
             ON playlist_tracks(track_id);
     ",
     },
+    Migration {
+        version: 6,
+        name: "add_cue_virtual_track_columns",
+        sql: "
+        ALTER TABLE tracks ADD COLUMN source_file_path TEXT;
+        ALTER TABLE tracks ADD COLUMN track_start_ms INTEGER;
+        ALTER TABLE tracks ADD COLUMN track_end_ms INTEGER;
+
+        CREATE INDEX IF NOT EXISTS idx_tracks_source_file_path
+            ON tracks(source_file_path);
+    ",
+    },
 ];
 
 /// Stored artist row.
@@ -185,9 +197,9 @@ pub struct AlbumRecord {
 }
 
 /// Input parameters for inserting or updating a track row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NewTrackRecord {
-    /// Unique local file path or source identifier.
+    /// Unique local file path or source identifier (e.g. `file_path#cue=01` for CUE tracks).
     pub source_path: String,
     /// Track title.
     pub title: Option<String>,
@@ -221,6 +233,12 @@ pub struct NewTrackRecord {
     pub disc_number: Option<u32>,
     /// Last modified Unix timestamp in seconds.
     pub last_modified: Option<i64>,
+    /// Backing audio file path when `source_path` is a CUE virtual track identifier.
+    pub source_file_path: Option<String>,
+    /// Optional CUE virtual track start offset in milliseconds.
+    pub track_start_ms: Option<u64>,
+    /// Optional CUE virtual track end offset in milliseconds.
+    pub track_end_ms: Option<u64>,
 }
 
 /// Stored track row from the `tracks` table.
@@ -228,7 +246,7 @@ pub struct NewTrackRecord {
 pub struct TrackRecord {
     /// Database primary key.
     pub id: i64,
-    /// Unique local file path or source identifier.
+    /// Unique local file path or source identifier (e.g. `file_path#cue=01` for CUE tracks).
     pub source_path: String,
     /// Track title.
     pub title: Option<String>,
@@ -264,6 +282,41 @@ pub struct TrackRecord {
     pub date_added: i64,
     /// Last modified Unix timestamp (seconds).
     pub last_modified: Option<i64>,
+    /// Backing audio file path when `source_path` is a CUE virtual track identifier.
+    pub source_file_path: Option<String>,
+    /// Optional CUE virtual track start offset in milliseconds.
+    pub track_start_ms: Option<u64>,
+    /// Optional CUE virtual track end offset in milliseconds.
+    pub track_end_ms: Option<u64>,
+}
+
+impl TrackRecord {
+    /// Returns the real audio file path on disk (resolving CUE virtual tracks to their backing file).
+    pub fn playback_file_path(&self) -> &str {
+        self.source_file_path
+            .as_deref()
+            .unwrap_or(&self.source_path)
+    }
+
+    /// Returns the bounded [`crate::audio::PlaybackSpan`] for this track.
+    pub fn playback_span(&self) -> crate::audio::PlaybackSpan {
+        crate::audio::PlaybackSpan::bounded(
+            Duration::from_millis(self.track_start_ms.unwrap_or(0)),
+            self.track_end_ms.map(Duration::from_millis),
+        )
+    }
+}
+
+/// Formats a canonical virtual track identifier for a CUE track (`"<file>#cue=NN"`).
+pub fn format_cue_virtual_path(audio_file_path: &str, track_number: u32) -> String {
+    format!("{audio_file_path}#cue={track_number:02}")
+}
+
+/// Parses a canonical CUE virtual track identifier (`"<file>#cue=NN"`) into `(file_path, track_number)`.
+pub fn parse_cue_virtual_path(source_path: &str) -> Option<(&str, u32)> {
+    let (file_part, cue_part) = source_path.rsplit_once("#cue=")?;
+    let track_num = cue_part.parse::<u32>().ok()?;
+    Some((file_part, track_num))
 }
 
 /// Stored playlist row from the `playlists` table with its track count.
@@ -476,7 +529,8 @@ impl LibraryDatabase {
                 "SELECT id, source_path, title, artist, album, album_artist,
                         artist_id, album_id, genre, duration_ms, codec,
                         sample_rate, bit_depth, channels, file_size,
-                        track_number, disc_number, date_added, last_modified
+                        track_number, disc_number, date_added, last_modified,
+                        source_file_path, track_start_ms, track_end_ms
                  FROM tracks WHERE id = ?1",
                 params![id],
                 row_to_track_record,
@@ -630,6 +684,7 @@ impl LibraryDatabase {
                     t.artist_id, t.album_id, t.genre, t.duration_ms, t.codec,
                     t.sample_rate, t.bit_depth, t.channels, t.file_size,
                     t.track_number, t.disc_number, t.date_added, t.last_modified,
+                    t.source_file_path, t.track_start_ms, t.track_end_ms,
                     pt.position
              FROM playlist_tracks pt
              INNER JOIN tracks t ON t.id = pt.track_id
@@ -638,7 +693,7 @@ impl LibraryDatabase {
         )?;
         let rows = stmt.query_map(params![playlist_id], |row| {
             let track = row_to_track_record(row)?;
-            let position: i64 = row.get(19)?;
+            let position: i64 = row.get(22)?;
             Ok(PlaylistTrackRecord {
                 playlist_id,
                 position: position.max(0) as usize,
@@ -770,18 +825,22 @@ pub(crate) fn upsert_track_conn(
     let now = unix_timestamp_secs();
     let duration_ms = track.duration_ms.map(|d| d as i64);
     let file_size = track.file_size as i64;
+    let track_start_ms = track.track_start_ms.map(|d| d as i64);
+    let track_end_ms = track.track_end_ms.map(|d| d as i64);
 
     conn.execute(
         "INSERT INTO tracks (
             source_path, title, artist, album, album_artist,
             artist_id, album_id, genre, duration_ms, codec,
             sample_rate, bit_depth, channels, file_size,
-            track_number, disc_number, date_added, last_modified
+            track_number, disc_number, date_added, last_modified,
+            source_file_path, track_start_ms, track_end_ms
         ) VALUES (
             ?1, ?2, ?3, ?4, ?5,
             ?6, ?7, ?8, ?9, ?10,
             ?11, ?12, ?13, ?14,
-            ?15, ?16, ?17, ?18
+            ?15, ?16, ?17, ?18,
+            ?19, ?20, ?21
         )
         ON CONFLICT(source_path) DO UPDATE SET
             title = excluded.title,
@@ -799,7 +858,10 @@ pub(crate) fn upsert_track_conn(
             file_size = excluded.file_size,
             track_number = excluded.track_number,
             disc_number = excluded.disc_number,
-            last_modified = excluded.last_modified",
+            last_modified = excluded.last_modified,
+            source_file_path = excluded.source_file_path,
+            track_start_ms = excluded.track_start_ms,
+            track_end_ms = excluded.track_end_ms",
         params![
             track.source_path,
             track.title,
@@ -819,6 +881,9 @@ pub(crate) fn upsert_track_conn(
             track.disc_number,
             now,
             track.last_modified,
+            track.source_file_path,
+            track_start_ms,
+            track_end_ms,
         ],
     )?;
 
@@ -834,7 +899,8 @@ pub(crate) fn get_track_by_path_conn(
         "SELECT id, source_path, title, artist, album, album_artist,
                 artist_id, album_id, genre, duration_ms, codec,
                 sample_rate, bit_depth, channels, file_size,
-                track_number, disc_number, date_added, last_modified
+                track_number, disc_number, date_added, last_modified,
+                source_file_path, track_start_ms, track_end_ms
          FROM tracks WHERE source_path = ?1",
         params![source_path],
         row_to_track_record,
@@ -848,7 +914,8 @@ pub(crate) fn list_tracks_conn(conn: &Connection) -> Result<Vec<TrackRecord>, Li
         "SELECT id, source_path, title, artist, album, album_artist,
                 artist_id, album_id, genre, duration_ms, codec,
                 sample_rate, bit_depth, channels, file_size,
-                track_number, disc_number, date_added, last_modified
+                track_number, disc_number, date_added, last_modified,
+                source_file_path, track_start_ms, track_end_ms
          FROM tracks
          ORDER BY COALESCE(album, ''), COALESCE(disc_number, 0),
                   COALESCE(track_number, 0), COALESCE(title, source_path)",
@@ -898,6 +965,8 @@ pub(crate) fn prune_orphaned_albums_and_artists_conn(
 pub(crate) fn row_to_track_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrackRecord> {
     let duration_ms: Option<i64> = row.get(9)?;
     let file_size: i64 = row.get(14)?;
+    let track_start_ms: Option<i64> = row.get(20)?;
+    let track_end_ms: Option<i64> = row.get(21)?;
     Ok(TrackRecord {
         id: row.get(0)?,
         source_path: row.get(1)?,
@@ -918,6 +987,9 @@ pub(crate) fn row_to_track_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<T
         disc_number: row.get(16)?,
         date_added: row.get(17)?,
         last_modified: row.get(18)?,
+        source_file_path: row.get(19)?,
+        track_start_ms: track_start_ms.map(|d| d.max(0) as u64),
+        track_end_ms: track_end_ms.map(|d| d.max(0) as u64),
     })
 }
 
@@ -935,11 +1007,11 @@ mod tests {
     #[test]
     fn opens_in_memory_and_runs_idempotent_migrations() {
         let mut db = LibraryDatabase::open_in_memory().expect("open in-memory db");
-        assert_eq!(db.schema_version().unwrap(), 5);
+        assert_eq!(db.schema_version().unwrap(), 6);
 
         // Re-running migrations should be a safe no-op
         db.run_migrations().expect("idempotent migrations");
-        assert_eq!(db.schema_version().unwrap(), 5);
+        assert_eq!(db.schema_version().unwrap(), 6);
     }
 
     #[test]
@@ -950,7 +1022,7 @@ mod tests {
 
         {
             let db = LibraryDatabase::open(&db_path).expect("create persistent db");
-            assert_eq!(db.schema_version().unwrap(), 5);
+            assert_eq!(db.schema_version().unwrap(), 6);
             let artist = db.upsert_artist("Miles Davis").unwrap();
             let album = db
                 .upsert_album("Kind of Blue", Some(artist.id), Some(1959), Some("cover_1"))
@@ -974,6 +1046,7 @@ mod tests {
                     track_number: Some(1),
                     disc_number: Some(1),
                     last_modified: Some(1_700_000_000),
+                    ..Default::default()
                 })
                 .unwrap();
             assert_eq!(track.title.as_deref(), Some("So What"));
@@ -1032,6 +1105,7 @@ mod tests {
             track_number: Some(1),
             disc_number: Some(1),
             last_modified: Some(100),
+            ..Default::default()
         };
         let inserted = db.upsert_track(&track).unwrap();
         track.title = Some("One More Time (Remastered)".to_string());
@@ -1129,6 +1203,7 @@ mod tests {
                 track_number: Some(1),
                 disc_number: Some(1),
                 last_modified: Some(100),
+                ..Default::default()
             })
             .unwrap();
         let track_b = db
@@ -1150,6 +1225,7 @@ mod tests {
                 track_number: Some(2),
                 disc_number: Some(1),
                 last_modified: Some(100),
+                ..Default::default()
             })
             .unwrap();
 
@@ -1240,8 +1316,8 @@ mod tests {
         }
 
         {
-            let db = LibraryDatabase::open(&db_path).expect("upgrade v4 db to v5");
-            assert_eq!(db.schema_version().unwrap(), 5);
+            let db = LibraryDatabase::open(&db_path).expect("upgrade v4 db to v6");
+            assert_eq!(db.schema_version().unwrap(), 6);
             assert_eq!(db.count_tracks().unwrap(), 1);
             let tracks = db.list_tracks().unwrap();
             assert_eq!(tracks[0].title.as_deref(), Some("Legacy Track"));

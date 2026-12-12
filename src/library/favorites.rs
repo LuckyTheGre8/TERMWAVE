@@ -99,6 +99,7 @@ impl LibraryDatabase {
                     t.artist_id, t.album_id, t.genre, t.duration_ms, t.codec,
                     t.sample_rate, t.bit_depth, t.channels, t.file_size,
                     t.track_number, t.disc_number, t.date_added, t.last_modified,
+                    t.source_file_path, t.track_start_ms, t.track_end_ms,
                     f.date_added
              FROM favorites f
              INNER JOIN tracks t ON t.id = f.track_id
@@ -107,8 +108,8 @@ impl LibraryDatabase {
 
         let rows = stmt.query_map([], |row| {
             let track = row_to_track_record(row)?;
-            let favorited_at: i64 = row.get(19)?;
-            let file_exists = Path::new(&track.source_path).is_file();
+            let favorited_at: i64 = row.get(22)?;
+            let file_exists = Path::new(track.playback_file_path()).is_file();
             Ok(FavoriteTrack {
                 track,
                 favorited_at,
@@ -177,6 +178,7 @@ mod tests {
             track_number: Some(1),
             disc_number: Some(1),
             last_modified: Some(100),
+            ..Default::default()
         }
     }
 

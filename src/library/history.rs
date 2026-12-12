@@ -221,6 +221,7 @@ impl LibraryDatabase {
                     t.artist_id, t.album_id, t.genre, t.duration_ms, t.codec,
                     t.sample_rate, t.bit_depth, t.channels, t.file_size,
                     t.track_number, t.disc_number, t.date_added, t.last_modified,
+                    t.source_file_path, t.track_start_ms, t.track_end_ms,
                     h.id, h.played_at, h.playback_duration_ms
              FROM playback_history h
              INNER JOIN tracks t ON t.id = h.track_id
@@ -230,9 +231,9 @@ impl LibraryDatabase {
 
         let rows = stmt.query_map(params![limit as i64], |row| {
             let track = row_to_track_record(row)?;
-            let history_id: i64 = row.get(19)?;
-            let played_at: i64 = row.get(20)?;
-            let duration_ms: i64 = row.get(21)?;
+            let history_id: i64 = row.get(22)?;
+            let played_at: i64 = row.get(23)?;
+            let duration_ms: i64 = row.get(24)?;
             Ok(PlaybackHistoryEntry {
                 id: history_id,
                 track,
@@ -259,6 +260,7 @@ impl LibraryDatabase {
                     t.artist_id, t.album_id, t.genre, t.duration_ms, t.codec,
                     t.sample_rate, t.bit_depth, t.channels, t.file_size,
                     t.track_number, t.disc_number, t.date_added, t.last_modified,
+                    t.source_file_path, t.track_start_ms, t.track_end_ms,
                     h.id, h.played_at, h.playback_duration_ms
              FROM playback_history h
              INNER JOIN tracks t ON t.id = h.track_id
@@ -275,9 +277,9 @@ impl LibraryDatabase {
 
         let rows = stmt.query_map(params![limit as i64], |row| {
             let track = row_to_track_record(row)?;
-            let history_id: i64 = row.get(19)?;
-            let played_at: i64 = row.get(20)?;
-            let duration_ms: i64 = row.get(21)?;
+            let history_id: i64 = row.get(22)?;
+            let played_at: i64 = row.get(23)?;
+            let duration_ms: i64 = row.get(24)?;
             Ok(PlaybackHistoryEntry {
                 id: history_id,
                 track,
@@ -331,6 +333,7 @@ mod tests {
             track_number: Some(1),
             disc_number: Some(1),
             last_modified: Some(100),
+            ..Default::default()
         })
         .unwrap()
     }

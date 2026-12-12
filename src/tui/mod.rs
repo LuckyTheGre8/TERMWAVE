@@ -1535,6 +1535,7 @@ mod tests {
             track_number: Some(1),
             disc_number: Some(1),
             last_modified: Some(100),
+            ..Default::default()
         })
         .unwrap();
 
@@ -1704,6 +1705,7 @@ mod tests {
                 track_number: Some(index as u32 + 1),
                 disc_number: Some(1),
                 last_modified: Some(1),
+                ..Default::default()
             })
             .unwrap();
         }
@@ -1902,6 +1904,7 @@ mod tests {
             track_number: Some(6),
             disc_number: Some(1),
             last_modified: Some(100),
+            ..Default::default()
         })
         .unwrap();
 
@@ -2026,6 +2029,9 @@ mod tests {
                 disc_number: Some(1),
                 date_added: 0,
                 last_modified: None,
+                source_file_path: None,
+                track_start_ms: None,
+                track_end_ms: None,
             })
             .collect();
         state.library.albums = (0..1_000)
@@ -2332,6 +2338,7 @@ mod tests {
                 track_number: Some(1),
                 disc_number: Some(1),
                 last_modified: Some(100),
+                ..Default::default()
             })
             .unwrap();
         let t2 = db
@@ -2353,6 +2360,7 @@ mod tests {
                 track_number: Some(2),
                 disc_number: Some(1),
                 last_modified: Some(100),
+                ..Default::default()
             })
             .unwrap();
 
