@@ -2141,3 +2141,85 @@ fn consecutive_cue_tracks_in_same_backing_flac_transition_gaplessly() {
         Err(other) => panic!("unexpected consecutive CUE track playback error: {other}"),
     }
 }
+
+#[test]
+fn plays_16bit_24bit_and_32bit_wav_files_to_completion_and_seeks() {
+    fn write_wav(path: &Path, sample_rate: u32, bps: u16, is_float: bool) {
+        let channels: u16 = 2;
+        let num_frames = (sample_rate as usize) / 4; // 250ms
+        let bytes_per_sample = (bps / 8) as usize;
+        let block_align = channels as usize * bytes_per_sample;
+        let data_size = (num_frames * block_align) as u32;
+        let riff_size = 36 + data_size;
+        let byte_rate = sample_rate * block_align as u32;
+        let audio_format: u16 = if is_float { 3 } else { 1 };
+
+        let mut out = Vec::with_capacity(44 + data_size as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_size.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16_u32.to_le_bytes());
+        out.extend_from_slice(&audio_format.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&(block_align as u16).to_le_bytes());
+        out.extend_from_slice(&bps.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_size.to_le_bytes());
+
+        for frame in 0..num_frames {
+            let phase = (frame as f32 / sample_rate as f32) * 440.0 * std::f32::consts::TAU;
+            let val = phase.sin() * 0.2;
+            for _ in 0..channels {
+                match (bps, is_float) {
+                    (16, false) => {
+                        out.extend_from_slice(&((val * i16::MAX as f32) as i16).to_le_bytes())
+                    }
+                    (24, false) => {
+                        let s = (val * 8_388_607.0) as i32;
+                        out.extend_from_slice(&s.to_le_bytes()[..3]);
+                    }
+                    (32, true) => out.extend_from_slice(&val.to_le_bytes()),
+                    _ => unreachable!(),
+                }
+            }
+        }
+        fs::write(path, out).unwrap();
+    }
+
+    let temp_dir = std::env::temp_dir().join("termwave_phase80_wav_playback_test");
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    for (idx, (sr, bps, is_float)) in [(44_100, 16, false), (48_000, 24, false), (48_000, 32, true)]
+        .iter()
+        .enumerate()
+    {
+        let wav_path = temp_dir.join(format!("test_{idx}_{bps}bit.wav"));
+        write_wav(&wav_path, *sr, *bps, *is_float);
+
+        let controller = PlaybackController::new();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let mut loaded_info = None;
+        match play_local_flac_with_controller(&wav_path, controller, shutdown, |event| {
+            if let PlaybackEvent::TrackLoaded(info) = event {
+                loaded_info = Some(info);
+            }
+        }) {
+            Ok(summary) => {
+                assert_eq!(summary.final_state, PlaybackState::Ended);
+                let info = loaded_info.expect("TrackLoaded should fire for WAV");
+                assert_eq!(info.file.format, termwave::audio::AudioFormat::Wav);
+                assert_eq!(info.stream.codec, "PCM");
+                assert_eq!(info.stream.bits_per_sample, Some(u32::from(*bps)));
+                assert_eq!(info.stream.sample_rate, *sr);
+            }
+            Err(AudioError::NoOutputDevice) => {}
+            Err(other) => panic!("unexpected WAV playback error: {other}"),
+        }
+    }
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}

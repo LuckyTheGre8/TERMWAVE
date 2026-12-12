@@ -172,9 +172,11 @@ fn detects_corrupted_flac_frame_data() {
 
 #[test]
 fn rejects_unsupported_non_flac_container() {
-    // Minimal RIFF/WAVE header (unsupported because only FLAC decoding is enabled).
-    let wav_header = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x02\x00\x44\xAC\x00\x00\x10\xB1\x02\x00\x04\x00\x10\x00data\x00\x00\x00\x00";
-    let err = FlacDecoder::from_source(Box::new(Cursor::new(wav_header.to_vec())), Some("wav"));
+    let unsupported_bytes = b"NOT_A_SUPPORTED_AUDIO_CONTAINER_FORMAT_0000";
+    let err = FlacDecoder::from_source(
+        Box::new(Cursor::new(unsupported_bytes.to_vec())),
+        Some("xyz"),
+    );
     assert!(err.is_err());
 }
 

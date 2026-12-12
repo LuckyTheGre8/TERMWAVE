@@ -1124,4 +1124,95 @@ mod tests {
             assert_eq!(info.bit_depth_label(), "Unavailable");
         }
     }
+
+    fn build_wav_bytes(
+        sample_rate: u32,
+        channels: u16,
+        bits_per_sample: u16,
+        is_float: bool,
+        num_frames: usize,
+    ) -> Vec<u8> {
+        let bytes_per_sample = (bits_per_sample / 8) as usize;
+        let block_align = channels as usize * bytes_per_sample;
+        let data_size = (num_frames * block_align) as u32;
+        let riff_size = 36 + data_size;
+        let byte_rate = sample_rate * block_align as u32;
+        let audio_format: u16 = if is_float { 3 } else { 1 };
+
+        let mut out = Vec::with_capacity(44 + data_size as usize);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_size.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16_u32.to_le_bytes());
+        out.extend_from_slice(&audio_format.to_le_bytes());
+        out.extend_from_slice(&channels.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&(block_align as u16).to_le_bytes());
+        out.extend_from_slice(&bits_per_sample.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_size.to_le_bytes());
+
+        for frame in 0..num_frames {
+            let phase = (frame as f32 / sample_rate as f32) * 440.0 * std::f32::consts::TAU;
+            let val = phase.sin() * 0.25;
+            for _ in 0..channels {
+                match (bits_per_sample, is_float) {
+                    (16, false) => {
+                        let s = (val * i16::MAX as f32) as i16;
+                        out.extend_from_slice(&s.to_le_bytes());
+                    }
+                    (24, false) => {
+                        let s = (val * 8_388_607.0) as i32;
+                        let bytes = s.to_le_bytes();
+                        out.extend_from_slice(&bytes[..3]);
+                    }
+                    (32, false) => {
+                        let s = (val as f64 * i32::MAX as f64) as i32;
+                        out.extend_from_slice(&s.to_le_bytes());
+                    }
+                    (32, true) => {
+                        out.extend_from_slice(&val.to_le_bytes());
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn decodes_and_seeks_16bit_24bit_and_32bit_wav_streams() {
+        for (sample_rate, channels, bps, is_float) in [
+            (44_100, 2, 16, false),
+            (48_000, 2, 24, false),
+            (96_000, 1, 32, false),
+            (48_000, 2, 32, true),
+        ] {
+            let num_frames = sample_rate as usize / 2; // 500 ms
+            let wav = build_wav_bytes(sample_rate, channels, bps, is_float, num_frames);
+            let cursor = std::io::Cursor::new(wav);
+            let mut decoder = AudioDecoder::from_source(Box::new(cursor), Some("wav"))
+                .expect("WAV stream should probe and decode");
+
+            let info = decoder.stream_info().clone();
+            assert_eq!(info.codec, "PCM");
+            assert_eq!(info.sample_rate, sample_rate);
+            assert_eq!(info.channels, channels);
+            assert_eq!(info.bits_per_sample, Some(u32::from(bps)));
+            assert!(info.seekable);
+            assert_eq!(info.total_frames, Some(num_frames as u64));
+
+            let first = decoder.decode_next().unwrap().expect("first PCM chunk");
+            assert!(!first.is_empty());
+
+            let landed = decoder.seek(Duration::from_millis(250)).unwrap();
+            assert!(landed <= Duration::from_millis(260));
+            let after_seek = decoder.decode_next().unwrap().expect("post-seek PCM chunk");
+            assert!(!after_seek.is_empty());
+
+            while decoder.decode_next().unwrap().is_some() {}
+        }
+    }
 }
