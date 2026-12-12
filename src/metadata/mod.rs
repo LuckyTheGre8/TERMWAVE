@@ -179,7 +179,7 @@ pub fn extract_metadata(path: impl AsRef<Path>) -> Result<TrackMetadata, Metadat
 pub fn extract_metadata_from_file(file: File, path: &Path) -> Result<TrackMetadata, MetadataError> {
     let mut reader = std::io::BufReader::with_capacity(16 * 1024, file);
     let oversized_artwork =
-        artwork::check_flac_picture_block_sizes(&mut reader, DEFAULT_MAX_ARTWORK_BYTES).is_err();
+        artwork::check_container_picture_sizes(&mut reader, DEFAULT_MAX_ARTWORK_BYTES).is_err();
     let parse_options = ParseOptions::new().read_cover_art(!oversized_artwork);
 
     let tagged_file = Probe::new(reader)
@@ -201,7 +201,7 @@ pub fn extract_metadata_from_reader<R: Read + Seek>(
     reader: &mut R,
 ) -> Result<TrackMetadata, MetadataError> {
     let oversized_artwork =
-        artwork::check_flac_picture_block_sizes(reader, DEFAULT_MAX_ARTWORK_BYTES).is_err();
+        artwork::check_container_picture_sizes(reader, DEFAULT_MAX_ARTWORK_BYTES).is_err();
     let parse_options = ParseOptions::new().read_cover_art(!oversized_artwork);
 
     let tagged_file = Probe::new(reader)

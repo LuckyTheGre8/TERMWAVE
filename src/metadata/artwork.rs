@@ -402,7 +402,7 @@ pub fn extract_artwork(
     let path = path.as_ref();
     let file = File::open(path).map_err(|err| map_io_error(err, path))?;
     let mut reader = std::io::BufReader::with_capacity(16 * 1024, file);
-    check_flac_picture_block_sizes(&mut reader, options.max_bytes)?;
+    check_container_picture_sizes(&mut reader, options.max_bytes)?;
 
     let tagged_file = Probe::new(reader)
         .guess_file_type()
@@ -430,7 +430,7 @@ pub fn extract_artwork_from_reader<R: Read + Seek>(
     reader: &mut R,
     options: ArtworkExtractOptions,
 ) -> Result<Option<EmbeddedArtwork>, MetadataError> {
-    check_flac_picture_block_sizes(reader, options.max_bytes)?;
+    check_container_picture_sizes(reader, options.max_bytes)?;
 
     let tagged_file = Probe::new(reader)
         .guess_file_type()
@@ -526,6 +526,240 @@ fn build_summary(picture: &Picture, picture_count: usize) -> ArtworkSummary {
         description,
         picture_count,
     }
+}
+
+/// Pre-scans container picture/tag headers across FLAC (`PICTURE`), ID3v2 (`APIC`/`PIC`),
+/// ISO MP4 (`covr`), and Ogg/Vorbis (`METADATA_BLOCK_PICTURE`) so oversized payloads are
+/// rejected before Lofty allocates or reads them into memory.
+pub(crate) fn check_container_picture_sizes<R: Read + Seek>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<(), MetadataError> {
+    let start_pos = reader.stream_position()?;
+    let mut prefix = [0u8; 12];
+    let n = read_prefix(reader, &mut prefix)?;
+    reader.seek(SeekFrom::Start(start_pos))?;
+
+    let result = if n >= 4 && &prefix[..4] == b"fLaC" {
+        check_flac_picture_block_sizes(reader, max_bytes)
+    } else if n >= 3 && &prefix[..3] == b"ID3" {
+        check_id3v2_apic_sizes(reader, max_bytes)
+    } else if n >= 8 && &prefix[4..8] == b"ftyp" {
+        check_mp4_covr_sizes(reader, max_bytes)
+    } else if n >= 4 && &prefix[..4] == b"OggS" {
+        check_ogg_vorbis_picture_sizes(reader, max_bytes)
+    } else {
+        Ok(())
+    };
+
+    let _ = reader.seek(SeekFrom::Start(start_pos));
+    result
+}
+
+fn read_prefix<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<usize, MetadataError> {
+    let mut total = 0;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(MetadataError::Io(err)),
+        }
+    }
+    Ok(total)
+}
+
+fn decode_synchsafe_u32(bytes: [u8; 4]) -> usize {
+    (((bytes[0] & 0x7F) as usize) << 21)
+        | (((bytes[1] & 0x7F) as usize) << 14)
+        | (((bytes[2] & 0x7F) as usize) << 7)
+        | ((bytes[3] & 0x7F) as usize)
+}
+
+fn check_id3v2_apic_sizes<R: Read + Seek>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<(), MetadataError> {
+    let mut hdr = [0u8; 10];
+    if reader.read_exact(&mut hdr).is_err() || &hdr[..3] != b"ID3" {
+        return Ok(());
+    }
+    let ver_major = hdr[3];
+    let tag_size = decode_synchsafe_u32([hdr[6], hdr[7], hdr[8], hdr[9]]);
+    let tag_end = reader.stream_position()?.saturating_add(tag_size as u64);
+
+    // Extended header (bit 6 of flags) in v2.3 / v2.4.
+    if (hdr[5] & 0x40) != 0 && ver_major >= 3 {
+        let mut ext_hdr = [0u8; 4];
+        if reader.read_exact(&mut ext_hdr).is_ok() {
+            let ext_size = if ver_major == 4 {
+                decode_synchsafe_u32(ext_hdr).saturating_sub(4)
+            } else {
+                u32::from_be_bytes(ext_hdr) as usize
+            };
+            let _ = reader.seek(SeekFrom::Current(ext_size as i64));
+        }
+    }
+
+    for _ in 0..2048 {
+        let pos = reader.stream_position()?;
+        if pos >= tag_end {
+            break;
+        }
+        if ver_major == 2 {
+            let mut fh = [0u8; 6];
+            if reader.read_exact(&mut fh).is_err() || fh[0] == 0 {
+                break;
+            }
+            let frame_size = ((fh[3] as usize) << 16) | ((fh[4] as usize) << 8) | (fh[5] as usize);
+            if &fh[..3] == b"PIC" && frame_size > max_bytes {
+                return Err(MetadataError::ArtworkTooLarge {
+                    size_bytes: frame_size,
+                    max_bytes,
+                });
+            }
+            if reader.seek(SeekFrom::Current(frame_size as i64)).is_err() {
+                break;
+            }
+        } else {
+            let mut fh = [0u8; 10];
+            if reader.read_exact(&mut fh).is_err() || fh[0] == 0 {
+                break;
+            }
+            let frame_size = if ver_major == 4 {
+                decode_synchsafe_u32([fh[4], fh[5], fh[6], fh[7]])
+            } else {
+                u32::from_be_bytes([fh[4], fh[5], fh[6], fh[7]]) as usize
+            };
+            if &fh[..4] == b"APIC" && frame_size > max_bytes {
+                return Err(MetadataError::ArtworkTooLarge {
+                    size_bytes: frame_size,
+                    max_bytes,
+                });
+            }
+            if reader.seek(SeekFrom::Current(frame_size as i64)).is_err() {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_mp4_covr_sizes<R: Read + Seek>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<(), MetadataError> {
+    let end_pos = reader.seek(SeekFrom::End(0))?;
+    reader.seek(SeekFrom::Start(0))?;
+    scan_mp4_boxes(reader, end_pos, max_bytes, 0)
+}
+
+fn scan_mp4_boxes<R: Read + Seek>(
+    reader: &mut R,
+    parent_end: u64,
+    max_bytes: usize,
+    depth: u8,
+) -> Result<(), MetadataError> {
+    if depth > 8 {
+        return Ok(());
+    }
+    for _ in 0..4096 {
+        let box_start = reader.stream_position()?;
+        if box_start + 8 > parent_end {
+            break;
+        }
+        let mut hdr = [0u8; 8];
+        if reader.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as u64;
+        let box_type = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (box_size, header_len) = if size32 == 1 {
+            let mut ext = [0u8; 8];
+            if reader.read_exact(&mut ext).is_err() {
+                break;
+            }
+            (u64::from_be_bytes(ext), 16u64)
+        } else if size32 == 0 {
+            (parent_end.saturating_sub(box_start), 8u64)
+        } else {
+            (size32, 8u64)
+        };
+
+        if box_size < header_len {
+            break;
+        }
+        let box_end = box_start.saturating_add(box_size).min(parent_end);
+        let payload_len = box_end.saturating_sub(box_start + header_len);
+
+        if &box_type == b"covr" || &box_type == b"data" && depth >= 4 {
+            let payload_usize = usize::try_from(payload_len).unwrap_or(usize::MAX);
+            if payload_usize > max_bytes {
+                return Err(MetadataError::ArtworkTooLarge {
+                    size_bytes: payload_usize,
+                    max_bytes,
+                });
+            }
+        }
+
+        match &box_type {
+            b"moov" | b"udta" | b"ilst" | b"covr" => {
+                scan_mp4_boxes(reader, box_end, max_bytes, depth + 1)?;
+            }
+            b"meta" => {
+                // ISO BMFF FullBox: skip 4-byte version/flags before child boxes.
+                if box_start + header_len + 4 <= box_end {
+                    reader.seek(SeekFrom::Start(box_start + header_len + 4))?;
+                    scan_mp4_boxes(reader, box_end, max_bytes, depth + 1)?;
+                }
+            }
+            _ => {}
+        }
+
+        if reader.seek(SeekFrom::Start(box_end)).is_err() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn check_ogg_vorbis_picture_sizes<R: Read + Seek>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<(), MetadataError> {
+    let mut current_packet_len: usize = 0;
+    for _ in 0..32 {
+        let mut hdr = [0u8; 27];
+        if reader.read_exact(&mut hdr).is_err() || &hdr[..4] != b"OggS" {
+            break;
+        }
+        let segments = hdr[26] as usize;
+        let mut table = vec![0u8; segments];
+        if reader.read_exact(&mut table).is_err() {
+            break;
+        }
+        let mut page_body_len: usize = 0;
+        for &seg in &table {
+            page_body_len = page_body_len.saturating_add(seg as usize);
+            current_packet_len = current_packet_len.saturating_add(seg as usize);
+            if current_packet_len > max_bytes {
+                return Err(MetadataError::ArtworkTooLarge {
+                    size_bytes: current_packet_len,
+                    max_bytes,
+                });
+            }
+            if seg < 255 {
+                current_packet_len = 0;
+            }
+        }
+        if reader
+            .seek(SeekFrom::Current(page_body_len as i64))
+            .is_err()
+        {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Pre-scans FLAC metadata block headers so oversized `PICTURE` blocks are
@@ -1001,5 +1235,70 @@ mod tests {
         let err = extract_artwork_from_reader(&mut bad_reader, ArtworkExtractOptions::default())
             .unwrap_err();
         assert!(matches!(err, MetadataError::ReadFailed(_)));
+    }
+
+    #[test]
+    fn rejects_oversized_artwork_headers_across_id3v2_mp4_and_ogg_before_reading() {
+        let cap = 1024;
+
+        // 1. ID3v2.3 APIC frame declaring 2048 bytes (> 1024 cap) without allocating payload.
+        let mut id3 = Vec::new();
+        id3.extend_from_slice(b"ID3\x03\x00\x00");
+        // Tag size (synchsafe): 10 + 2048 = 2058 (0x0000100A -> [0,0,16,10])
+        id3.extend_from_slice(&[0x00, 0x00, 0x10, 0x0A]);
+        id3.extend_from_slice(b"APIC");
+        id3.extend_from_slice(&(2048_u32).to_be_bytes());
+        id3.extend_from_slice(&[0x00, 0x00]);
+        let mut id3_cursor = Cursor::new(id3);
+        let id3_err = check_container_picture_sizes(&mut id3_cursor, cap).unwrap_err();
+        assert!(matches!(
+            id3_err,
+            MetadataError::ArtworkTooLarge {
+                size_bytes: 2048,
+                max_bytes: 1024
+            }
+        ));
+
+        // 2. ISO MP4 moov -> udta -> meta -> ilst -> covr declaring 4096 bytes.
+        fn wrap_box(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = ((8 + payload.len()) as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(tag);
+            out.extend_from_slice(payload);
+            out
+        }
+        let covr_box = wrap_box(b"covr", &vec![0u8; 2048]);
+        let ilst_box = wrap_box(b"ilst", &covr_box);
+        let mut meta_payload = vec![0u8; 4]; // FullBox version + flags
+        meta_payload.extend_from_slice(&ilst_box);
+        let meta_box = wrap_box(b"meta", &meta_payload);
+        let udta_box = wrap_box(b"udta", &meta_box);
+        let moov_box = wrap_box(b"moov", &udta_box);
+        let mut mp4 = wrap_box(b"ftyp", b"M4A \x00\x00\x00\x00");
+        mp4.extend_from_slice(&moov_box);
+        let mut mp4_cursor = Cursor::new(mp4);
+        let mp4_err = check_container_picture_sizes(&mut mp4_cursor, cap).unwrap_err();
+        assert!(matches!(
+            mp4_err,
+            MetadataError::ArtworkTooLarge {
+                size_bytes: 2048,
+                max_bytes: 1024
+            }
+        ));
+
+        // 3. OggS header packet spanning > 1024 bytes via segment table lacing.
+        let mut ogg = Vec::new();
+        ogg.extend_from_slice(b"OggS");
+        ogg.extend_from_slice(&[0u8; 22]); // version..seq..checksum
+        ogg.push(5); // 5 segments of 255 bytes = 1275 bytes (> 1024 cap)
+        ogg.extend_from_slice(&[255, 255, 255, 255, 255]);
+        let mut ogg_cursor = Cursor::new(ogg);
+        let ogg_err = check_container_picture_sizes(&mut ogg_cursor, cap).unwrap_err();
+        assert!(matches!(
+            ogg_err,
+            MetadataError::ArtworkTooLarge {
+                size_bytes: 1275,
+                max_bytes: 1024
+            }
+        ));
     }
 }
