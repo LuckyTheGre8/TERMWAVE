@@ -8,7 +8,13 @@ use std::path::Path;
 use std::time::Duration;
 
 use symphonia::core::audio::{Channels, SampleBuffer};
-use symphonia::core::codecs::{CODEC_TYPE_FLAC, CodecParameters, Decoder, DecoderOptions};
+use symphonia::core::codecs::{
+    CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3, CODEC_TYPE_NULL,
+    CODEC_TYPE_PCM_F32BE, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F64BE, CODEC_TYPE_PCM_F64LE,
+    CODEC_TYPE_PCM_S16BE, CODEC_TYPE_PCM_S16LE, CODEC_TYPE_PCM_S24BE, CODEC_TYPE_PCM_S24LE,
+    CODEC_TYPE_PCM_S32BE, CODEC_TYPE_PCM_S32LE, CODEC_TYPE_PCM_U8, CODEC_TYPE_VORBIS,
+    CodecParameters, CodecType, Decoder, DecoderOptions,
+};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
@@ -19,7 +25,7 @@ use symphonia::core::units::Time;
 use crate::metadata::{ReplayGainMetadata, TrackMetadata};
 
 use super::AudioError;
-use super::source::{AudioSource, LocalFileSource};
+use super::source::{AudioSource, BoxedAudioSourceMediaBridge, LocalFileSource};
 
 /// Maximum valid sample rate defined by the FLAC specification (655,350 Hz).
 const MAX_FLAC_SAMPLE_RATE: u32 = 655_350;
@@ -216,8 +222,8 @@ pub(crate) fn detect_channel_layout(channels: Channels) -> Option<String> {
     Some(label.to_string())
 }
 
-/// Streaming FLAC decoder backed by any [`MediaSource`].
-pub struct FlacDecoder {
+/// Streaming multi-format audio decoder backed by Symphonia and any [`MediaSource`].
+pub struct AudioDecoder {
     format: Option<Box<dyn FormatReader>>,
     decoder: Box<dyn Decoder>,
     track_id: u32,
@@ -230,14 +236,17 @@ pub struct FlacDecoder {
     finished: bool,
 }
 
-impl FlacDecoder {
-    /// Opens a local FLAC file and prepares it for streaming decode.
+/// Backward-compatible alias for [`AudioDecoder`].
+pub type FlacDecoder = AudioDecoder;
+
+impl AudioDecoder {
+    /// Opens a local audio file and prepares it for streaming decode.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, AudioError> {
         let source = LocalFileSource::open(path)?;
         Self::from_audio_source(Box::new(source))
     }
 
-    /// Creates a FLAC decoder from an [`AudioSource`] abstraction.
+    /// Creates an audio decoder from an [`AudioSource`] abstraction.
     ///
     /// Preserves seeking capabilities and format hints while remaining decoupled from filesystem paths.
     pub fn from_audio_source(source: Box<dyn AudioSource>) -> Result<Self, AudioError> {
@@ -246,7 +255,15 @@ impl FlacDecoder {
         Self::from_source(media_source, hint.as_deref())
     }
 
-    /// Creates a FLAC decoder from any [`MediaSource`] implementation.
+    /// Creates an audio decoder from a [`BoxedAudioSourceMediaBridge`] and optional format hint.
+    pub fn from_media_bridge(
+        bridge: BoxedAudioSourceMediaBridge,
+        extension_hint: Option<&str>,
+    ) -> Result<Self, AudioError> {
+        Self::from_source(Box::new(bridge), extension_hint)
+    }
+
+    /// Creates an audio decoder from any [`MediaSource`] implementation.
     pub fn from_source(
         source: Box<dyn MediaSource>,
         extension_hint: Option<&str>,
@@ -256,8 +273,6 @@ impl FlacDecoder {
         let mut hint = Hint::new();
         if let Some(ext) = extension_hint {
             hint.with_extension(ext);
-        } else {
-            hint.with_extension("flac");
         }
 
         let mut probed = symphonia::default::get_probe()
@@ -270,18 +285,18 @@ impl FlacDecoder {
             .map_err(|err| {
                 let mapped = map_probe_error(err);
                 tracing::error!(
-                    extension_hint = extension_hint.unwrap_or("flac"),
+                    extension_hint = extension_hint.unwrap_or("auto"),
                     error = %crate::logging::redact_sensitive_text(&mapped.to_string()),
-                    "FLAC container probe failed"
+                    "audio container probe failed"
                 );
                 mapped
             })?;
 
         let mut format = probed.format;
-        let track = select_flac_track(&*format).inspect_err(|err| {
+        let track = select_audio_track(&*format).inspect_err(|err| {
             tracing::error!(
                 error = %crate::logging::redact_sensitive_text(&err.to_string()),
-                "failed to select FLAC audio track"
+                "failed to select audio track"
             );
         })?;
         let track_id = track.id;
@@ -345,8 +360,6 @@ impl FlacDecoder {
         let mut hint = Hint::new();
         if let Some(ext) = &self.extension_hint {
             hint.with_extension(ext);
-        } else {
-            hint.with_extension("flac");
         }
 
         let probed = symphonia::default::get_probe()
@@ -358,7 +371,7 @@ impl FlacDecoder {
             )
             .map_err(map_probe_error)?;
 
-        let track = select_flac_track(&*probed.format)?;
+        let track = select_audio_track(&*probed.format)?;
         self.track_id = track.id;
         self.format = Some(probed.format);
         self.decoder.reset();
@@ -638,13 +651,13 @@ impl FlacDecoder {
     }
 }
 
-/// Selects the primary FLAC audio track from the probed container.
-fn select_flac_track(
+/// Selects the primary supported audio track from the probed container.
+fn select_audio_track(
     format: &dyn FormatReader,
 ) -> Result<&symphonia::core::formats::Track, AudioError> {
     if let Some(track) = format
         .default_track()
-        .filter(|track| track.codec_params.codec == CODEC_TYPE_FLAC)
+        .filter(|track| classify_codec(track.codec_params.codec).is_some())
     {
         return Ok(track);
     }
@@ -652,60 +665,87 @@ fn select_flac_track(
     format
         .tracks()
         .iter()
-        .find(|track| track.codec_params.codec == CODEC_TYPE_FLAC)
+        .find(|track| classify_codec(track.codec_params.codec).is_some())
         .ok_or_else(|| {
-            AudioError::UnsupportedConfiguration("no FLAC audio track found in stream".to_string())
+            AudioError::UnsupportedConfiguration(
+                "no supported audio track found in stream".to_string(),
+            )
         })
+}
+
+fn classify_codec(codec: CodecType) -> Option<(&'static str, bool, Option<u32>)> {
+    match codec {
+        CODEC_TYPE_NULL => None,
+        CODEC_TYPE_FLAC => Some(("FLAC", false, None)),
+        CODEC_TYPE_ALAC => Some(("ALAC", false, None)),
+        CODEC_TYPE_MP3 => Some(("MP3", true, None)),
+        CODEC_TYPE_VORBIS => Some(("Vorbis", true, None)),
+        CODEC_TYPE_AAC => Some(("AAC", true, None)),
+        CODEC_TYPE_PCM_U8 => Some(("PCM", false, Some(8))),
+        CODEC_TYPE_PCM_S16LE | CODEC_TYPE_PCM_S16BE => Some(("PCM", false, Some(16))),
+        CODEC_TYPE_PCM_S24LE | CODEC_TYPE_PCM_S24BE => Some(("PCM", false, Some(24))),
+        CODEC_TYPE_PCM_S32LE | CODEC_TYPE_PCM_S32BE | CODEC_TYPE_PCM_F32LE
+        | CODEC_TYPE_PCM_F32BE => Some(("PCM", false, Some(32))),
+        CODEC_TYPE_PCM_F64LE | CODEC_TYPE_PCM_F64BE => Some(("PCM", false, Some(64))),
+        _ => None,
+    }
 }
 
 /// Extracts and validates source stream parameters from [`CodecParameters`].
 pub(crate) fn extract_stream_info(params: &CodecParameters) -> Result<AudioStreamInfo, AudioError> {
-    if params.codec != CODEC_TYPE_FLAC {
-        return Err(AudioError::UnsupportedConfiguration(
-            "expected FLAC codec stream".to_string(),
-        ));
-    }
+    let (codec_name, is_lossy, inferred_bps) = classify_codec(params.codec).ok_or_else(|| {
+        AudioError::UnsupportedConfiguration("unsupported or null audio codec".to_string())
+    })?;
 
     let sample_rate = params.sample_rate.ok_or_else(|| {
-        AudioError::UnsupportedConfiguration("FLAC stream is missing sample rate".to_string())
+        AudioError::UnsupportedConfiguration(format!("{codec_name} stream is missing sample rate"))
     })?;
     if sample_rate == 0 || sample_rate > MAX_FLAC_SAMPLE_RATE {
         return Err(AudioError::UnsupportedConfiguration(format!(
-            "unsupported FLAC sample rate: {sample_rate} Hz"
+            "unsupported {codec_name} sample rate: {sample_rate} Hz"
         )));
     }
 
     let channels_layout = params.channels.ok_or_else(|| {
-        AudioError::UnsupportedConfiguration("FLAC stream is missing channel layout".to_string())
+        AudioError::UnsupportedConfiguration(format!(
+            "{codec_name} stream is missing channel layout"
+        ))
     })?;
     let channel_count = channels_layout.count();
     if channel_count == 0 || channel_count > MAX_FLAC_CHANNELS {
         return Err(AudioError::UnsupportedConfiguration(format!(
-            "unsupported FLAC channel count: {channel_count}"
+            "unsupported {codec_name} channel count: {channel_count}"
         )));
     }
     let channels = u16::try_from(channel_count).map_err(|_| {
         AudioError::UnsupportedConfiguration(format!(
-            "unsupported FLAC channel count: {channel_count}"
+            "unsupported {codec_name} channel count: {channel_count}"
         ))
     })?;
 
-    if let Some(bps) = params.bits_per_sample
-        && !(4..=32).contains(&bps)
-    {
-        return Err(AudioError::UnsupportedConfiguration(format!(
-            "unsupported FLAC bit depth: {bps}-bit"
-        )));
-    }
+    let bits_per_sample = if is_lossy {
+        None
+    } else {
+        let bps = params.bits_per_sample.or(inferred_bps);
+        let max_bits = if codec_name == "PCM" { 64 } else { 32 };
+        if let Some(bits) = bps
+            && !(4..=max_bits).contains(&bits)
+        {
+            return Err(AudioError::UnsupportedConfiguration(format!(
+                "unsupported {codec_name} bit depth: {bits}-bit"
+            )));
+        }
+        bps
+    };
 
     let total_frames = params.n_frames;
     let duration = total_frames.map(|frames| frames_to_duration(frames, sample_rate));
     let channel_layout = detect_channel_layout(channels_layout);
 
     Ok(AudioStreamInfo {
-        codec: "FLAC",
+        codec: codec_name,
         sample_rate,
-        bits_per_sample: params.bits_per_sample,
+        bits_per_sample,
         channels,
         channel_layout,
         total_frames,
@@ -1034,5 +1074,54 @@ mod tests {
             estimate_bitrate_kbps(12_000_000, Some(Duration::from_secs(120))),
             Some(800)
         );
+    }
+
+    #[test]
+    fn extracts_lossless_bit_depths_and_clears_bit_depth_for_lossy_codecs() {
+        let mut pcm24 = CodecParameters::new();
+        pcm24
+            .for_codec(CODEC_TYPE_PCM_S24LE)
+            .with_sample_rate(96_000)
+            .with_channels(Channels::FRONT_LEFT | Channels::FRONT_RIGHT);
+        let pcm_info = extract_stream_info(&pcm24).unwrap();
+        assert_eq!(pcm_info.codec, "PCM");
+        assert_eq!(pcm_info.bits_per_sample, Some(24));
+        assert_eq!(pcm_info.bit_depth_label(), "24-bit");
+
+        let mut f32_pcm = CodecParameters::new();
+        f32_pcm
+            .for_codec(CODEC_TYPE_PCM_F32LE)
+            .with_sample_rate(48_000)
+            .with_channels(Channels::FRONT_LEFT | Channels::FRONT_RIGHT);
+        assert_eq!(
+            extract_stream_info(&f32_pcm).unwrap().bits_per_sample,
+            Some(32)
+        );
+
+        let mut alac = CodecParameters::new();
+        alac.for_codec(CODEC_TYPE_ALAC)
+            .with_sample_rate(44_100)
+            .with_bits_per_sample(16)
+            .with_channels(Channels::FRONT_LEFT | Channels::FRONT_RIGHT);
+        let alac_info = extract_stream_info(&alac).unwrap();
+        assert_eq!(alac_info.codec, "ALAC");
+        assert_eq!(alac_info.bits_per_sample, Some(16));
+
+        for (codec, label) in [
+            (CODEC_TYPE_MP3, "MP3"),
+            (CODEC_TYPE_VORBIS, "Vorbis"),
+            (CODEC_TYPE_AAC, "AAC"),
+        ] {
+            let mut lossy = CodecParameters::new();
+            lossy
+                .for_codec(codec)
+                .with_sample_rate(44_100)
+                .with_bits_per_sample(16)
+                .with_channels(Channels::FRONT_LEFT | Channels::FRONT_RIGHT);
+            let info = extract_stream_info(&lossy).unwrap();
+            assert_eq!(info.codec, label);
+            assert_eq!(info.bits_per_sample, None);
+            assert_eq!(info.bit_depth_label(), "Unavailable");
+        }
     }
 }

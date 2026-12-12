@@ -34,8 +34,9 @@ pub use buffer::{
     StreamBufferConfig, StreamBufferConsumer, StreamBufferProducer,
 };
 pub use decoder::{
-    AudioStreamInfo, DEFAULT_SEEK_STEP, FlacDecoder, MetadataAvailability, SeekCapabilities,
-    estimate_bitrate_kbps, format_channel_configuration, format_file_size, format_sample_rate_khz,
+    AudioDecoder, AudioStreamInfo, DEFAULT_SEEK_STEP, FlacDecoder, MetadataAvailability,
+    SeekCapabilities, estimate_bitrate_kbps, format_channel_configuration, format_file_size,
+    format_sample_rate_khz,
 };
 pub use equalizer::{
     EQ_BAND_COUNT, EQ_BAND_FREQUENCIES_HZ, EQ_BAND_LABELS, EqualizerConfig, EqualizerPreset,
