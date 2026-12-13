@@ -1350,19 +1350,16 @@ fn print_track_info(info: &PlaybackTrackInfo, track_index: Option<usize>, track_
         info.stream.sample_rate,
         info.stream.channel_configuration(),
     );
-    let resample_note = if info.output.is_resampling(info.stream.sample_rate) {
-        " | resampled"
-    } else {
-        ""
-    };
+    let status_label = info
+        .output
+        .status_telemetry_label(info.stream.sample_rate, false);
     println!(
-        "Output:  {} | {} Hz | {} | {} | {} ({}){resample_note}",
+        "Output:  {} | {} Hz | {} | {} | {} | {status_label}",
         info.output.name,
         info.output.sample_rate,
         crate::audio::format_channel_configuration(info.output.channels, None),
         info.output.sample_format,
         info.output.backend,
-        info.output.mode,
     );
     if let Some(reason) = &info.output.fallback_reason {
         println!("Note:    {reason}");

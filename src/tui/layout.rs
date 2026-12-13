@@ -740,7 +740,10 @@ fn render_main_content(frame: &mut Frame, area: Rect, state: &TuiState, np: &Now
                     Style::default().fg(Color::DarkGray),
                 )));
                 lines.push(Line::from(Span::styled(
-                    format!("Output:  {}", np.output_format_label),
+                    format!(
+                        "Output:  {}  |  {}",
+                        np.output_format_label, np.output_status_label
+                    ),
                     Style::default().fg(Color::DarkGray),
                 )));
                 lines.push(Line::from(Span::styled(
@@ -1193,12 +1196,13 @@ fn render_playback_bar(frame: &mut Frame, area: Rect, state: &TuiState, np: &Now
         };
         Line::from(Span::styled(
             format!(
-                "{}  |  {}  |  {}  |  Shuffle: {shuffle_label}  |  Repeat: {}  |  {}{seek_badge}",
+                "{}  |  {}  |  {}  |  Shuffle: {shuffle_label}  |  Repeat: {}  |  {}  |  {}{seek_badge}",
                 np.volume_label,
                 np.replay_gain_label,
                 np.equalizer_label,
                 state.repeat_mode,
-                np.audio_info
+                np.audio_info,
+                np.output_status_label
             ),
             Style::default().fg(Color::DarkGray),
         ))

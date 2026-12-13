@@ -145,6 +145,48 @@ impl OutputDeviceInfo {
     pub fn is_resampling(&self, source_sample_rate: u32) -> bool {
         source_sample_rate > 0 && self.sample_rate > 0 && self.sample_rate != source_sample_rate
     }
+
+    /// Evaluates whether hardware output is strictly bit-perfect for the active
+    /// source and DSP pipeline state.
+    pub fn evaluate_bit_perfect(
+        &self,
+        source_sample_rate: u32,
+        volume_percent: u8,
+        muted: bool,
+        replay_gain_is_off: bool,
+        equalizer_is_neutral: bool,
+        software_resampling_active: bool,
+    ) -> bool {
+        self.mode == OutputMode::Exclusive
+            && source_sample_rate > 0
+            && self.sample_rate == source_sample_rate
+            && !muted
+            && volume_percent == 100
+            && replay_gain_is_off
+            && equalizer_is_neutral
+            && !software_resampling_active
+            && !self.is_resampling(source_sample_rate)
+    }
+
+    /// Formats the verified output signal path status for CLI and TUI telemetry.
+    pub fn status_telemetry_label(
+        &self,
+        source_sample_rate: u32,
+        software_resampling_active: bool,
+    ) -> String {
+        let base = if self.bit_perfect_verified {
+            "Bit-Perfect (Exclusive)"
+        } else if self.mode == OutputMode::Exclusive {
+            "Exclusive (DSP Active)"
+        } else {
+            "Shared (Mixer)"
+        };
+        if software_resampling_active || self.is_resampling(source_sample_rate) {
+            format!("{base} | resampled")
+        } else {
+            base.to_string()
+        }
+    }
 }
 
 impl fmt::Display for OutputDeviceInfo {
@@ -627,5 +669,51 @@ mod tests {
         assert!(!state.playing.load(Ordering::Acquire));
         player.stop();
         assert!(player.empty());
+    }
+
+    #[test]
+    fn evaluates_bit_perfect_and_telemetry_labels_across_dsp_and_rate_states() {
+        let mut info = OutputDeviceInfo {
+            name: "USB DAC".to_string(),
+            sample_rate: 96_000,
+            channels: 2,
+            sample_format: "I24/32 (Exclusive)".to_string(),
+            backend: "WASAPI".to_string(),
+            mode: OutputMode::Exclusive,
+            bit_perfect_verified: false,
+            fallback_reason: None,
+        };
+
+        assert!(info.evaluate_bit_perfect(96_000, 100, false, true, true, false));
+        info.bit_perfect_verified =
+            info.evaluate_bit_perfect(96_000, 100, false, true, true, false);
+        assert_eq!(
+            info.status_telemetry_label(96_000, false),
+            "Bit-Perfect (Exclusive)"
+        );
+
+        // Software DSP changes clear bit_perfect_verified cleanly.
+        assert!(!info.evaluate_bit_perfect(96_000, 80, false, true, true, false));
+        assert!(!info.evaluate_bit_perfect(96_000, 100, true, true, true, false));
+        assert!(!info.evaluate_bit_perfect(96_000, 100, false, false, true, false));
+        assert!(!info.evaluate_bit_perfect(96_000, 100, false, true, false, false));
+        assert!(!info.evaluate_bit_perfect(96_000, 100, false, true, true, true));
+
+        info.bit_perfect_verified = false;
+        assert_eq!(
+            info.status_telemetry_label(96_000, false),
+            "Exclusive (DSP Active)"
+        );
+        assert_eq!(
+            info.status_telemetry_label(48_000, false),
+            "Exclusive (DSP Active) | resampled"
+        );
+
+        info.mode = OutputMode::Shared;
+        assert_eq!(info.status_telemetry_label(96_000, false), "Shared (Mixer)");
+        assert_eq!(
+            info.status_telemetry_label(44_100, false),
+            "Shared (Mixer) | resampled"
+        );
     }
 }

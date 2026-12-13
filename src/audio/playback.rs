@@ -524,7 +524,25 @@ impl ControllerInner {
             .store(result.linear_gain.to_bits(), Ordering::Relaxed);
     }
 
+    fn refresh_bit_perfect_status(&mut self) {
+        let Some(track) = &mut self.track_info else {
+            return;
+        };
+        let replay_gain_is_off =
+            self.replay_gain.mode == super::ReplayGainMode::Off && !self.replay_gain_result.active;
+        let equalizer_is_neutral = self.equalizer.is_neutral();
+        track.output.bit_perfect_verified = track.output.evaluate_bit_perfect(
+            track.stream.sample_rate,
+            self.volume.percent(),
+            self.volume.is_muted(),
+            replay_gain_is_off,
+            equalizer_is_neutral,
+            false,
+        );
+    }
+
     fn commit_state_change(&mut self) {
+        self.refresh_bit_perfect_status();
         self.revision = self.revision.saturating_add(1);
         if self.subscribers.is_empty() {
             return;
@@ -1395,12 +1413,15 @@ impl PlaybackController {
             .unwrap_or_default()
     }
 
-    fn set_loaded_track(&self, info: PlaybackTrackInfo) {
+    fn set_loaded_track(&self, info: PlaybackTrackInfo) -> PlaybackTrackInfo {
         let mut inner = self.lock_inner();
         inner.track_info = Some(info);
         inner.last_error = None;
         inner.refresh_replay_gain();
+        inner.refresh_bit_perfect_status();
+        let finalized = inner.track_info.clone().expect("track_info just set");
         self.commit_and_notify(inner);
+        finalized
     }
 
     fn set_track_seek_context(
@@ -1559,28 +1580,30 @@ impl PlaybackController {
         capabilities: SeekCapabilities,
         coordinator: Arc<SeekCoordinator>,
         stop_signal: Arc<AtomicBool>,
-    ) -> bool {
+    ) -> Option<PlaybackTrackInfo> {
         let mut inner = self.lock_inner();
         if inner.stop_requested || inner.track_switch_requested {
-            return false;
+            return None;
         }
         let advanced = inner
             .queue
             .as_mut()
             .is_some_and(|q| q.advance_next().is_ok());
         if !advanced {
-            return false;
+            return None;
         }
         inner.track_info = Some(info);
         inner.last_error = None;
         inner.refresh_replay_gain();
+        inner.refresh_bit_perfect_status();
+        let finalized = inner.track_info.clone();
         inner.seek_capabilities = capabilities;
         inner.seek_coordinator = Some(coordinator);
         inner.stop_signal = Some(stop_signal);
         inner.accumulated_elapsed = Duration::ZERO;
         inner.active_since = Some(Instant::now());
         self.commit_and_notify(inner);
-        true
+        finalized
     }
 
     fn drain_pending_events(&self, on_event: &mut impl FnMut(PlaybackEvent)) {
@@ -2325,7 +2348,7 @@ fn play_decoded_track(
         metadata,
         span,
     };
-    controller.set_loaded_track(track_info.clone());
+    let track_info = controller.set_loaded_track(track_info);
     on_event(PlaybackEvent::TrackLoaded(track_info));
 
     let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(PACKET_CHANNEL_CAPACITY);
@@ -2712,14 +2735,14 @@ fn wait_for_playback(
                 is_seekable: next.stream_info.seekable,
                 duration: next.stream_info.duration,
             };
-            if controller.promote_gapless_track(
+            if let Some(finalized_track) = controller.promote_gapless_track(
                 next.track_info.clone(),
                 next_caps,
                 Arc::clone(&next.seek_coordinator),
                 Arc::clone(&next.stop_decoder),
             ) {
                 join_decoder_worker(decoder_handle, &stop_decoder, Some(&seek_coordinator));
-                on_event(PlaybackEvent::TrackLoaded(next.track_info));
+                on_event(PlaybackEvent::TrackLoaded(finalized_track));
                 decoder_handle = next.decoder_handle;
                 channels = next.channels;
                 sample_rate = next.sample_rate;
@@ -3899,5 +3922,133 @@ mod tests {
         assert_eq!(controller.replay_gain_config().mode, ReplayGainMode::Album);
         controller.cycle_replay_gain_mode();
         assert_eq!(controller.replay_gain_config().mode, ReplayGainMode::Off);
+    }
+
+    #[test]
+    fn dynamically_updates_bit_perfect_verified_on_dsp_volume_and_rate_changes() {
+        let controller = PlaybackController::new();
+        controller
+            .begin_loading_with_queue(TrackQueue::new(vec![PathBuf::from("hi_res.flac")]))
+            .unwrap();
+        let track = PlaybackTrackInfo {
+            file: ValidatedAudioFile {
+                path: PathBuf::from("hi_res.flac"),
+                format: crate::audio::AudioFormat::Flac,
+                size_bytes: 1_000_000,
+            },
+            source: SourceDescriptor::local_file(PathBuf::from("hi_res.flac"), 1_000_000),
+            stream: AudioStreamInfo {
+                codec: "FLAC",
+                sample_rate: 96_000,
+                bits_per_sample: Some(24),
+                channels: 2,
+                channel_layout: Some("Stereo".to_string()),
+                duration: Some(Duration::from_secs(60)),
+                total_frames: Some(96_000 * 60),
+                seekable: true,
+            },
+            output: OutputDeviceInfo {
+                name: "USB DAC".to_string(),
+                sample_rate: 96_000,
+                channels: 2,
+                sample_format: "I24/32 (Exclusive)".to_string(),
+                backend: "WASAPI".to_string(),
+                mode: OutputMode::Exclusive,
+                bit_perfect_verified: false,
+                fallback_reason: None,
+            },
+            metadata: crate::metadata::TrackMetadata::default(),
+            span: PlaybackSpan::default(),
+        };
+
+        let finalized = controller.set_loaded_track(track);
+        assert!(finalized.output.bit_perfect_verified);
+
+        // Adjusting volume away from 100% clears bit-perfect, restoring 100% restores it.
+        controller.set_volume_percent(85).unwrap();
+        assert!(
+            !controller
+                .snapshot()
+                .track
+                .unwrap()
+                .output
+                .bit_perfect_verified
+        );
+        controller.set_volume_percent(100).unwrap();
+        assert!(
+            controller
+                .snapshot()
+                .track
+                .unwrap()
+                .output
+                .bit_perfect_verified
+        );
+
+        // Muting clears bit-perfect cleanly.
+        controller.toggle_mute();
+        assert!(
+            !controller
+                .snapshot()
+                .track
+                .unwrap()
+                .output
+                .bit_perfect_verified
+        );
+        controller.unmute();
+        assert!(
+            controller
+                .snapshot()
+                .track
+                .unwrap()
+                .output
+                .bit_perfect_verified
+        );
+
+        // ReplayGain and non-flat Equalizer clear bit-perfect; flat/disabled EQ + RG Off restore it.
+        controller.cycle_replay_gain_mode();
+        assert!(
+            !controller
+                .snapshot()
+                .track
+                .unwrap()
+                .output
+                .bit_perfect_verified
+        );
+        controller
+            .set_replay_gain_config(ReplayGainConfig::default())
+            .unwrap();
+        assert!(
+            controller
+                .snapshot()
+                .track
+                .unwrap()
+                .output
+                .bit_perfect_verified
+        );
+
+        controller.set_equalizer_preset(EqualizerPreset::Rock, true);
+        assert!(
+            !controller
+                .snapshot()
+                .track
+                .unwrap()
+                .output
+                .bit_perfect_verified
+        );
+        controller.set_equalizer_preset(EqualizerPreset::Flat, true);
+        assert!(
+            controller
+                .snapshot()
+                .track
+                .unwrap()
+                .output
+                .bit_perfect_verified
+        );
+
+        // Sample-rate mismatch never claims bit-perfect even with exclusive + clean DSP.
+        let mut mismatch_track = controller.snapshot().track.unwrap();
+        mismatch_track.stream.sample_rate = 44_100;
+        let mismatch_final = controller.set_loaded_track(mismatch_track);
+        assert!(!mismatch_final.output.bit_perfect_verified);
     }
 }

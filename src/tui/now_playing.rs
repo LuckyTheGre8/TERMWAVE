@@ -85,6 +85,8 @@ pub struct NowPlayingInfo {
     pub decoded_format_label: String,
     /// Active system audio output format summary (sample rate, channels, backend sample format).
     pub output_format_label: String,
+    /// Honest verified signal-path status (`Bit-Perfect (Exclusive)` / `Exclusive (DSP Active)` / `Shared (Mixer)`).
+    pub output_status_label: String,
     /// Detailed audio statistics for the loaded track, if any.
     pub stats: Option<AudioStatistics>,
     /// Single-line audio statistics summary for the Home panel.
@@ -220,6 +222,19 @@ impl NowPlayingInfo {
                 "{} • {src_rate} • {channel_config_label}",
                 track.stream.decoded_sample_format()
             );
+            let mut verified_output = track.output.clone();
+            let replay_gain_is_off = snapshot.replay_gain.mode == crate::audio::ReplayGainMode::Off
+                && !snapshot.replay_gain_result.active;
+            verified_output.bit_perfect_verified = verified_output.evaluate_bit_perfect(
+                track.stream.sample_rate,
+                snapshot.volume_percent,
+                snapshot.muted,
+                replay_gain_is_off,
+                snapshot.equalizer.is_neutral(),
+                false,
+            );
+            let output_status_label =
+                verified_output.status_telemetry_label(track.stream.sample_rate, false);
             let output_format_label = format!(
                 "{out_rate} • {out_channels} • {}",
                 track.output.sample_format
@@ -249,6 +264,7 @@ impl NowPlayingInfo {
                 source_format_label,
                 decoded_format_label,
                 output_format_label,
+                output_status_label,
                 stats: Some(stats),
                 stats_line,
                 audio_info,
@@ -281,6 +297,7 @@ impl NowPlayingInfo {
                 source_format_label: "No source stream".to_string(),
                 decoded_format_label: "32-bit float PCM (f32) idle".to_string(),
                 output_format_label: "Not initialized".to_string(),
+                output_status_label: "Idle".to_string(),
                 stats: None,
                 stats_line: "No active audio statistics".to_string(),
                 audio_info: "FLAC Lossless Engine Ready".to_string(),
@@ -543,6 +560,36 @@ mod tests {
         assert_eq!(
             seek_target_from_column(0, 0, 0, Duration::from_secs(200)),
             None
+        );
+    }
+
+    #[test]
+    fn formats_honest_output_status_telemetry_for_exclusive_dsp_and_shared_paths() {
+        let mut snap = sample_snapshot(TrackMetadata::default(), PlaybackState::Playing);
+        let shared_np = NowPlayingInfo::from_snapshot(&snap);
+        assert_eq!(shared_np.output_status_label, "Shared (Mixer) | resampled");
+
+        if let Some(track) = &mut snap.track {
+            track.output.mode = crate::audio::OutputMode::Exclusive;
+            track.output.sample_rate = 96_000;
+        }
+        snap.volume_percent = 100;
+        snap.muted = false;
+        let exclusive_bp = NowPlayingInfo::from_snapshot(&snap);
+        assert_eq!(exclusive_bp.output_status_label, "Bit-Perfect (Exclusive)");
+
+        snap.volume_percent = 75;
+        let exclusive_dsp = NowPlayingInfo::from_snapshot(&snap);
+        assert_eq!(exclusive_dsp.output_status_label, "Exclusive (DSP Active)");
+
+        snap.volume_percent = 100;
+        if let Some(track) = &mut snap.track {
+            track.output.sample_rate = 48_000;
+        }
+        let exclusive_resampled = NowPlayingInfo::from_snapshot(&snap);
+        assert_eq!(
+            exclusive_resampled.output_status_label,
+            "Exclusive (DSP Active) | resampled"
         );
     }
 }
