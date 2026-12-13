@@ -13,9 +13,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use rodio::{ChannelCount, Player, SampleRate};
+use rodio::{ChannelCount, SampleRate};
 
 use super::channel_source::{ChannelAudioSource, SharedEqualizerState};
+use super::output::OutputPlayer;
 pub use super::preload::PreloadedTrack;
 pub use super::seek::PlaybackSpan;
 use super::seek::SeekCoordinator;
@@ -160,7 +161,7 @@ impl Default for AtomicGain {
 struct ControllerInner {
     revision: u64,
     state: PlaybackState,
-    player: Option<Player>,
+    player: Option<OutputPlayer>,
     queue: Option<TrackQueue>,
     queue_spans: Vec<PlaybackSpan>,
     preloaded_next: Option<PreloadedTrack>,
@@ -1514,7 +1515,11 @@ impl PlaybackController {
         inner.stop_requested || inner.track_switch_requested
     }
 
-    fn start_playing(&self, player: Player, shutdown: &AtomicBool) -> Result<bool, AudioError> {
+    fn start_playing(
+        &self,
+        player: OutputPlayer,
+        shutdown: &AtomicBool,
+    ) -> Result<bool, AudioError> {
         let mut inner = self.lock_inner();
         if inner.stop_requested || inner.track_switch_requested || shutdown.load(Ordering::Acquire)
         {
@@ -1593,7 +1598,8 @@ impl PlaybackController {
 
     fn is_ready_to_finish_playing(&self) -> bool {
         let inner = self.lock_inner();
-        inner.state == PlaybackState::Playing && inner.player.as_ref().is_some_and(Player::empty)
+        inner.state == PlaybackState::Playing
+            && inner.player.as_ref().is_some_and(OutputPlayer::empty)
     }
 
     fn finish_ended_or_advance(&self) -> TrackEndOutcome {
@@ -1602,7 +1608,7 @@ impl PlaybackController {
             return TrackEndOutcome::StillPlaying;
         }
         if inner.state != PlaybackState::Playing
-            || !inner.player.as_ref().is_some_and(Player::empty)
+            || !inner.player.as_ref().is_some_and(OutputPlayer::empty)
         {
             return TrackEndOutcome::StillPlaying;
         }
@@ -2413,7 +2419,7 @@ fn play_decoded_track(
     .with_finished_flag(Arc::clone(&source_finished))
     .with_chunk_recycler(recycle_tx);
 
-    let player = Player::connect_new(output.mixer());
+    let player = output.create_player();
     player.append(source);
     match controller.start_playing(player, shutdown) {
         Ok(true) => {}
