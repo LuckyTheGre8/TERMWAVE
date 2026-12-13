@@ -413,6 +413,9 @@ pub struct PlaybackConfig {
     pub resample_quality: ResampleQuality,
     /// Automatically attempt resume when a disconnected audio device returns (`false` by default).
     pub auto_reconnect: bool,
+    /// Enable OS media transport controls (Linux MPRIS D-Bus / Windows SMTC; `true` by default).
+    #[serde(default = "default_true")]
+    pub media_controls: bool,
     /// ReplayGain normalization preferences (`Off` by default).
     pub replay_gain: ReplayGainConfig,
     /// 10-band equalizer configuration (disabled and flat by default).
@@ -433,6 +436,7 @@ impl Default for PlaybackConfig {
             output_mode: OutputMode::Shared,
             resample_quality: ResampleQuality::Off,
             auto_reconnect: false,
+            media_controls: true,
             replay_gain: ReplayGainConfig::default(),
             equalizer: EqualizerConfig::default(),
             visualizer: VisualizerConfig::default(),
@@ -975,6 +979,7 @@ mod tests {
         // Missing file returns sensible defaults
         let loaded_missing = AppConfig::load(&config_path).unwrap();
         assert_eq!(loaded_missing, AppConfig::default());
+        assert!(loaded_missing.playback.media_controls);
 
         // Customize theme, hex color, keybinding, and playback defaults
         let custom = AppConfig {

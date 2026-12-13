@@ -5,6 +5,7 @@
 //! headless/offline environments fail softly to disabled.
 
 pub mod mpris;
+pub mod smtc;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -143,25 +144,40 @@ impl MediaControlsHandle {
                 tracing::debug!(
                     "no Linux D-Bus session bus detected; MPRIS media controls disabled"
                 );
-                return Self {
+                Self {
                     backend_name: "Disabled",
                     shutdown: local_shutdown,
                     worker: None,
-                };
+                }
+            } else {
+                let worker = mpris::spawn_mpris_bridge(
+                    controller.clone(),
+                    Arc::clone(&local_shutdown),
+                    parent_shutdown,
+                );
+                Self {
+                    backend_name: "MPRIS (D-Bus)",
+                    shutdown: local_shutdown,
+                    worker,
+                }
             }
-            let worker = mpris::spawn_mpris_bridge(
+        }
+
+        #[cfg(windows)]
+        {
+            let worker = smtc::spawn_smtc_bridge(
                 controller.clone(),
                 Arc::clone(&local_shutdown),
                 parent_shutdown,
             );
-            return Self {
-                backend_name: "MPRIS (D-Bus)",
+            Self {
+                backend_name: "SMTC (Windows)",
                 shutdown: local_shutdown,
                 worker,
-            };
+            }
         }
 
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (controller, parent_shutdown);
             Self {
