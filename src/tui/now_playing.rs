@@ -231,10 +231,12 @@ impl NowPlayingInfo {
                 snapshot.muted,
                 replay_gain_is_off,
                 snapshot.equalizer.is_neutral(),
-                false,
+                snapshot.software_resampling_active,
             );
-            let output_status_label =
-                verified_output.status_telemetry_label(track.stream.sample_rate, false);
+            let output_status_label = verified_output.status_telemetry_label(
+                track.stream.sample_rate,
+                snapshot.software_resampling_active,
+            );
             let output_format_label = format!(
                 "{out_rate} • {out_channels} • {}",
                 track.output.sample_format

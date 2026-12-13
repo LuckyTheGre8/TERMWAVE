@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::audio::{
-    EqualizerConfig, OutputBackend, OutputMode, ReplayGainConfig, StreamBufferConfig,
-    VisualizerConfig,
+    EqualizerConfig, OutputBackend, OutputMode, ReplayGainConfig, ResampleQuality,
+    StreamBufferConfig, VisualizerConfig,
 };
 use crate::logging::LoggingConfig;
 
@@ -409,6 +409,8 @@ pub struct PlaybackConfig {
     pub output_backend: OutputBackend,
     /// Preferred audio output mode (`Shared` by default).
     pub output_mode: OutputMode,
+    /// Opt-in software polyphase resampler profile (`Off` by default).
+    pub resample_quality: ResampleQuality,
     /// ReplayGain normalization preferences (`Off` by default).
     pub replay_gain: ReplayGainConfig,
     /// 10-band equalizer configuration (disabled and flat by default).
@@ -427,6 +429,7 @@ impl Default for PlaybackConfig {
             output_device: None,
             output_backend: OutputBackend::Auto,
             output_mode: OutputMode::Shared,
+            resample_quality: ResampleQuality::Off,
             replay_gain: ReplayGainConfig::default(),
             equalizer: EqualizerConfig::default(),
             visualizer: VisualizerConfig::default(),

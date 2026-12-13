@@ -252,6 +252,10 @@ impl OutputPlayer {
         self.inner.append_source(Box::new(source));
     }
 
+    pub(crate) fn append_boxed(&self, source: Box<dyn Source<Item = f32> + Send>) {
+        self.inner.append_source(source);
+    }
+
     pub(crate) fn play(&self) {
         self.inner.play();
     }

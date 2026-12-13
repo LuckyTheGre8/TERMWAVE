@@ -16,19 +16,19 @@ pub mod metadata;
 pub mod tui;
 
 pub use audio::{
-    AudioDeviceDescriptor, AudioSampleTap, AudioSource, BufferStatus, BufferedStreamSource,
-    DEFAULT_BAND_COUNT, DEFAULT_FFT_SIZE, DEFAULT_SMOOTHING, EQ_BAND_COUNT, EQ_BAND_FREQUENCIES_HZ,
-    EQ_BAND_LABELS, EqualizerConfig, EqualizerPreset, EqualizerProcessor, HttpClientConfig,
-    HttpStreamMetadata, HttpStreamSource, LocalFileSource, MAX_BAND_COUNT, MAX_FFT_SIZE,
-    MIN_BAND_COUNT, MIN_FFT_SIZE, MemoryAudioSource, MetadataAvailability, NetworkFileSource,
-    NetworkLocation, NonSeekableSource, OutputBackend, OutputCapabilities, OutputMode,
-    RangeSupport, RecoveryPolicy, RecoverySnapshot, ReplayGainConfig, ReplayGainMode,
-    ReplayGainResult, SeekBehavior, SourceCapabilities, SourceDescriptor, SourceKind,
-    SourceLifecycleState, SpectrumAnalyzer, StreamBuffer, StreamBufferConfig, StreamBufferConsumer,
-    StreamBufferProducer, VisualizerConfig, VisualizerStyle, available_output_backends,
-    enumerate_output_devices, is_output_device_available, parse_network_location,
-    query_device_capabilities, render_spectrum_string, resolve_smb_uri, validate_http_url,
-    verify_nas_path_reachable,
+    AudioDeviceDescriptor, AudioResampler, AudioSampleTap, AudioSource, BufferStatus,
+    BufferedStreamSource, DEFAULT_BAND_COUNT, DEFAULT_FFT_SIZE, DEFAULT_SMOOTHING, EQ_BAND_COUNT,
+    EQ_BAND_FREQUENCIES_HZ, EQ_BAND_LABELS, EqualizerConfig, EqualizerPreset, EqualizerProcessor,
+    HttpClientConfig, HttpStreamMetadata, HttpStreamSource, LocalFileSource, MAX_BAND_COUNT,
+    MAX_FFT_SIZE, MIN_BAND_COUNT, MIN_FFT_SIZE, MemoryAudioSource, MetadataAvailability,
+    NetworkFileSource, NetworkLocation, NonSeekableSource, OutputBackend, OutputCapabilities,
+    OutputMode, RangeSupport, RecoveryPolicy, RecoverySnapshot, ReplayGainConfig, ReplayGainMode,
+    ReplayGainResult, ResampleQuality, SeekBehavior, SourceCapabilities, SourceDescriptor,
+    SourceKind, SourceLifecycleState, SpectrumAnalyzer, StreamBuffer, StreamBufferConfig,
+    StreamBufferConsumer, StreamBufferProducer, VisualizerConfig, VisualizerStyle,
+    available_output_backends, enumerate_output_devices, is_output_device_available,
+    parse_network_location, query_device_capabilities, render_spectrum_string, resolve_smb_uri,
+    should_engage_software_resampler, validate_http_url, verify_nas_path_reachable,
 };
 pub use config::{
     AppConfig, CURRENT_CONFIG_VERSION, ColorSpec, ConfigError, ConfigLoadReport, ConfigLoadStatus,

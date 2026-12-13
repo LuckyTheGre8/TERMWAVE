@@ -16,6 +16,7 @@ pub mod playback;
 pub mod preload;
 pub mod queue;
 pub mod replay_gain;
+pub mod resampler;
 pub(crate) mod seek;
 pub mod source;
 pub mod validation;
@@ -69,6 +70,7 @@ pub use replay_gain::{
     MAX_PREAMP_DB, MIN_PREAMP_DB, ReplayGainConfig, ReplayGainMode, ReplayGainResult,
     compute_replay_gain, db_to_linear, linear_to_db, validate_preamp_db,
 };
+pub use resampler::{AudioResampler, ResampleQuality, should_engage_software_resampler};
 pub use seek::PlaybackSpan;
 pub use source::{
     AudioSource, BoxedAudioSourceMediaBridge, LocalFileSource, MemoryAudioSource,

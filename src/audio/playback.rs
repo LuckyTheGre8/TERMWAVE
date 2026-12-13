@@ -18,6 +18,7 @@ use rodio::{ChannelCount, SampleRate};
 use super::channel_source::{ChannelAudioSource, SharedEqualizerState};
 use super::output::OutputPlayer;
 pub use super::preload::PreloadedTrack;
+use super::resampler::{AudioResampler, ResampledSource, should_engage_software_resampler};
 pub use super::seek::PlaybackSpan;
 use super::seek::SeekCoordinator;
 use super::worker::{
@@ -29,8 +30,8 @@ use super::{
     AudioError, AudioFormat, AudioOutput, AudioSampleTap, AudioStreamInfo, DEFAULT_VOLUME_STEP,
     EqualizerConfig, EqualizerPreset, FlacDecoder, HttpClientConfig, HttpStreamSource,
     LocalFileSource, NetworkFileSource, OutputBackend, OutputDeviceInfo, OutputMode, PlaybackState,
-    ReplayGainConfig, ReplayGainResult, SeekCapabilities, SourceDescriptor, StreamBufferConsumer,
-    TrackQueue, ValidatedAudioFile, VolumeState, compute_replay_gain,
+    ReplayGainConfig, ReplayGainResult, ResampleQuality, SeekCapabilities, SourceDescriptor,
+    StreamBufferConsumer, TrackQueue, ValidatedAudioFile, VolumeState, compute_replay_gain,
 };
 
 /// Bounded per-subscriber queue depth for non-blocking state change updates.
@@ -82,6 +83,10 @@ pub struct PlaybackSnapshot {
     pub output_backend: OutputBackend,
     /// Preferred output mode (`Shared` by default; `Exclusive` falls back to `Shared`).
     pub output_mode: OutputMode,
+    /// Active software polyphase resampler profile (`Off` by default).
+    pub resample_quality: ResampleQuality,
+    /// Whether software resampling is currently active for the loaded track.
+    pub software_resampling_active: bool,
     /// Error description recorded when playback enters [`PlaybackState::Error`].
     pub last_error: Option<String>,
 }
@@ -177,6 +182,7 @@ struct ControllerInner {
     output_device_preference: Option<String>,
     output_backend: OutputBackend,
     output_mode: OutputMode,
+    resample_quality: ResampleQuality,
     seek_capabilities: SeekCapabilities,
     seek_coordinator: Option<Arc<SeekCoordinator>>,
     resume_after_seek: PlaybackState,
@@ -508,6 +514,14 @@ impl ControllerInner {
             output_device_preference: self.output_device_preference.clone(),
             output_backend: self.output_backend,
             output_mode: self.output_mode,
+            resample_quality: self.resample_quality,
+            software_resampling_active: self.track_info.as_ref().is_some_and(|track| {
+                should_engage_software_resampler(
+                    self.resample_quality,
+                    track.stream.sample_rate,
+                    track.output.sample_rate,
+                )
+            }),
             last_error: self.last_error.clone(),
         }
     }
@@ -531,13 +545,18 @@ impl ControllerInner {
         let replay_gain_is_off =
             self.replay_gain.mode == super::ReplayGainMode::Off && !self.replay_gain_result.active;
         let equalizer_is_neutral = self.equalizer.is_neutral();
+        let software_resampling_active = should_engage_software_resampler(
+            self.resample_quality,
+            track.stream.sample_rate,
+            track.output.sample_rate,
+        );
         track.output.bit_perfect_verified = track.output.evaluate_bit_perfect(
             track.stream.sample_rate,
             self.volume.percent(),
             self.volume.is_muted(),
             replay_gain_is_off,
             equalizer_is_neutral,
-            false,
+            software_resampling_active,
         );
     }
 
@@ -1227,6 +1246,18 @@ impl PlaybackController {
         self.commit_and_notify(inner);
     }
 
+    /// Returns the configured software polyphase [`ResampleQuality`] (`Off` by default).
+    pub fn resample_quality(&self) -> ResampleQuality {
+        self.lock_inner().resample_quality
+    }
+
+    /// Configures opt-in software polyphase resampling (`Off` by default).
+    pub fn set_resample_quality(&self, quality: ResampleQuality) {
+        let mut inner = self.lock_inner();
+        inner.resample_quality = quality;
+        self.commit_and_notify(inner);
+    }
+
     /// Increases volume by the default 5% step, clamped safely at unity gain (`1.0`).
     pub fn increase_volume(&self) -> f32 {
         self.adjust_volume(DEFAULT_VOLUME_STEP)
@@ -1558,7 +1589,7 @@ impl PlaybackController {
         Ok(true)
     }
 
-    fn append_gapless_source(&self, source: ChannelAudioSource) -> bool {
+    fn append_gapless_source(&self, source: Box<dyn rodio::Source<Item = f32> + Send>) -> bool {
         let inner = self.lock_inner();
         if inner.stop_requested
             || inner.track_switch_requested
@@ -1567,7 +1598,7 @@ impl PlaybackController {
             return false;
         }
         if let Some(player) = &inner.player {
-            player.append(source);
+            player.append_boxed(source);
             true
         } else {
             false
@@ -2290,33 +2321,62 @@ fn play_decoded_track(
 
     let output = match reusable_output {
         Some(out) => out,
-        None => match AudioOutput::open_configured(
-            preferred_device.as_deref(),
-            output_backend,
-            output_mode,
-            Some(stream_info.sample_rate),
-            Some(stream_info.channels),
-            Some(Arc::clone(&shared_error)),
-        ) {
-            Ok(out) => out,
-            Err(err) => {
-                if should_stop_now(controller, shutdown) {
-                    drop(decoder);
-                    return Ok(stop_before_worker(
-                        controller,
-                        None,
-                        stream_info,
-                        OutputDeviceInfo::uninitialized(),
-                        on_event,
-                    ));
+        None => {
+            let opened = match AudioOutput::open_configured(
+                preferred_device.as_deref(),
+                output_backend,
+                output_mode,
+                Some(stream_info.sample_rate),
+                Some(stream_info.channels),
+                Some(Arc::clone(&shared_error)),
+            ) {
+                Ok(out) => out,
+                Err(err) => {
+                    if should_stop_now(controller, shutdown) {
+                        drop(decoder);
+                        return Ok(stop_before_worker(
+                            controller,
+                            None,
+                            stream_info,
+                            OutputDeviceInfo::uninitialized(),
+                            on_event,
+                        ));
+                    }
+                    if controller.take_track_switch() {
+                        drop(decoder);
+                        return Ok(TrackWaitOutcome::SwitchTrack);
+                    }
+                    return Err(fail_and_emit(controller, err, on_event));
                 }
-                if controller.take_track_switch() {
-                    drop(decoder);
-                    return Ok(TrackWaitOutcome::SwitchTrack);
+            };
+            // When opt-in resampling is enabled and an exclusive endpoint strictly rejected
+            // the source rate (falling back to Shared), try opening the DAC exclusively at a
+            // hardware-supported rate so ResampledSource can feed exclusive hardware cleanly.
+            if output_mode == OutputMode::Exclusive
+                && controller.resample_quality().is_enabled()
+                && opened.device_info().mode == OutputMode::Shared
+                && opened.device_info().fallback_reason.is_some()
+            {
+                let shared_fallback = opened;
+                match AudioOutput::open_configured(
+                    preferred_device.as_deref(),
+                    output_backend,
+                    OutputMode::Exclusive,
+                    None,
+                    Some(stream_info.channels),
+                    Some(Arc::clone(&shared_error)),
+                ) {
+                    Ok(exclusive_out)
+                        if exclusive_out.device_info().mode == OutputMode::Exclusive =>
+                    {
+                        exclusive_out
+                    }
+                    _ => shared_fallback,
                 }
-                return Err(fail_and_emit(controller, err, on_event));
+            } else {
+                opened
             }
-        },
+        }
     };
     let output_info = output.device_info().clone();
 
@@ -2442,8 +2502,15 @@ fn play_decoded_track(
     .with_finished_flag(Arc::clone(&source_finished))
     .with_chunk_recycler(recycle_tx);
 
+    let playback_source = wrap_with_optional_resampler(
+        source,
+        controller.resample_quality(),
+        sample_rate.get(),
+        output_info.sample_rate,
+        usize::from(channels.get()),
+    );
     let player = output.create_player();
-    player.append(source);
+    player.append_boxed(playback_source);
     match controller.start_playing(player, shutdown) {
         Ok(true) => {}
         Ok(false) => {
@@ -2584,7 +2651,14 @@ fn try_prepare_gapless_next(
     .with_finished_flag(Arc::clone(&source_finished))
     .with_chunk_recycler(recycle_tx);
 
-    if !controller.append_gapless_source(source) {
+    let gapless_source = wrap_with_optional_resampler(
+        source,
+        controller.resample_quality(),
+        sample_rate.get(),
+        output_info.sample_rate,
+        usize::from(channels.get()),
+    );
+    if !controller.append_gapless_source(gapless_source) {
         join_decoder_worker(decoder_handle, &stop_decoder, Some(&seek_coordinator));
         return None;
     }
@@ -2609,6 +2683,32 @@ fn try_prepare_gapless_next(
         source_finished,
         seek_coordinator,
     })
+}
+
+fn wrap_with_optional_resampler(
+    source: ChannelAudioSource,
+    quality: ResampleQuality,
+    source_rate: u32,
+    output_rate: u32,
+    channels: usize,
+) -> Box<dyn rodio::Source<Item = f32> + Send> {
+    match AudioResampler::new(quality, source_rate, output_rate, channels) {
+        Ok(Some(resampler)) => {
+            tracing::info!(
+                quality = %quality,
+                input_rate = source_rate,
+                output_rate,
+                channels,
+                "engaging opt-in polyphase software resampler"
+            );
+            Box::new(ResampledSource::new(source, resampler))
+        }
+        Ok(None) => Box::new(source),
+        Err(err) => {
+            tracing::warn!(error = %err, "resampler setup failed; bypassing software resampler");
+            Box::new(source)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4050,5 +4150,13 @@ mod tests {
         mismatch_track.stream.sample_rate = 44_100;
         let mismatch_final = controller.set_loaded_track(mismatch_track);
         assert!(!mismatch_final.output.bit_perfect_verified);
+
+        // Resampler preference defaults to Off and clears bit_perfect_verified when active on mixed rates.
+        assert_eq!(controller.resample_quality(), ResampleQuality::Off);
+        controller.set_resample_quality(ResampleQuality::High);
+        assert_eq!(controller.resample_quality(), ResampleQuality::High);
+        let snap = controller.snapshot();
+        assert_eq!(snap.resample_quality, ResampleQuality::High);
+        assert!(snap.software_resampling_active);
     }
 }
