@@ -2352,3 +2352,145 @@ fn plays_aac_lc_m4a_with_lossy_telemetry_and_no_bit_depth() {
         Err(other) => panic!("unexpected AAC playback error: {other}"),
     }
 }
+
+#[test]
+fn mixed_codec_directory_scan_indexes_codecs_and_searches_fts() {
+    let temp_dir = std::env::temp_dir().join("termwave_phase87_mixed_codec_index");
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    fs::copy(
+        fixture_path("sine_16bit_44100_stereo.flac"),
+        temp_dir.join("01_track.flac"),
+    )
+    .unwrap();
+    fs::copy(
+        fixture_path("sine_16bit_44100_stereo.aiff"),
+        temp_dir.join("02_track.aiff"),
+    )
+    .unwrap();
+    fs::copy(
+        fixture_path("sine_vbr_44100_stereo.mp3"),
+        temp_dir.join("03_track.mp3"),
+    )
+    .unwrap();
+    fs::copy(
+        fixture_path("sine_44100_stereo.ogg"),
+        temp_dir.join("04_track.ogg"),
+    )
+    .unwrap();
+    fs::copy(
+        fixture_path("sine_16bit_44100_stereo_alac.m4a"),
+        temp_dir.join("05_alac.m4a"),
+    )
+    .unwrap();
+    fs::copy(
+        fixture_path("sine_44100_stereo_aac.m4a"),
+        temp_dir.join("06_aac.m4a"),
+    )
+    .unwrap();
+    // Minimal 16-bit 44.1kHz stereo WAV
+    let mut wav = Vec::with_capacity(44 + 4410 * 4);
+    let data_bytes = (4410 * 4) as u32;
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16_u32.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes());
+    wav.extend_from_slice(&2_u16.to_le_bytes());
+    wav.extend_from_slice(&44100_u32.to_le_bytes());
+    wav.extend_from_slice(&(44100_u32 * 4).to_le_bytes());
+    wav.extend_from_slice(&4_u16.to_le_bytes());
+    wav.extend_from_slice(&16_u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    wav.resize(44 + data_bytes as usize, 0);
+    fs::write(temp_dir.join("07_track.wav"), wav).unwrap();
+
+    let scan_opts = termwave::ScanOptions {
+        verify_headers: true,
+        ..termwave::ScanOptions::default()
+    };
+    let mut db = termwave::LibraryDatabase::open_in_memory().unwrap();
+    let idx = termwave::index_directory(
+        &mut db,
+        &temp_dir,
+        &scan_opts,
+        &termwave::IndexOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(idx.added_tracks, 7);
+
+    let tracks = db.list_tracks().unwrap();
+    assert_eq!(tracks.len(), 7);
+    let codecs: Vec<&str> = tracks.iter().map(|t| t.codec.as_str()).collect();
+    for expected in ["FLAC", "AIFF", "MP3", "OGG", "AAC", "WAV"] {
+        assert!(
+            codecs.contains(&expected),
+            "expected codec {expected} in {codecs:?}"
+        );
+    }
+
+    // Verify FTS5 search hits multi-codec tags
+    let vorbis_hits = db
+        .search_tracks("Vorbis", termwave::SearchOptions::default())
+        .unwrap();
+    assert_eq!(vorbis_hits.len(), 1);
+    assert_eq!(vorbis_hits[0].codec, "OGG");
+
+    let alac_hits = db
+        .search_tracks("ALAC", termwave::SearchOptions::default())
+        .unwrap();
+    assert_eq!(alac_hits.len(), 1);
+
+    // Save all 7 mixed-codec paths into a persisted SQLite playlist & reload into TrackQueue
+    let queue_paths: Vec<PathBuf> = tracks
+        .iter()
+        .map(|t| PathBuf::from(&t.source_path))
+        .collect();
+    let queue = termwave::audio::TrackQueue::new(queue_paths.clone());
+    let pl = db.save_queue_as_playlist("Mixed Codecs", &queue).unwrap();
+    let loaded = db.load_playlist_tracks_for_queue(pl.id).unwrap();
+    assert!(loaded.missing_paths.is_empty());
+    assert_eq!(loaded.paths, queue_paths);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn plays_mixed_codec_playlist_with_gapless_and_switch_transitions() {
+    let tracks = [
+        fixture_path("sine_16bit_44100_stereo.flac"),
+        fixture_path("sine_vbr_44100_stereo.mp3"),
+        fixture_path("sine_24bit_96000_mono.flac"),
+        fixture_path("sine_44100_stereo.ogg"),
+    ];
+    let controller = PlaybackController::new();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut loaded_streams = Vec::new();
+
+    match play_local_playlist_with_controller(&tracks, controller, shutdown, |event| {
+        if let PlaybackEvent::TrackLoaded(info) = event {
+            loaded_streams.push((
+                info.stream.codec,
+                info.stream.sample_rate,
+                info.stream.bits_per_sample,
+            ));
+        }
+    }) {
+        Ok(summary) => {
+            assert_eq!(summary.final_state, PlaybackState::Ended);
+            assert_eq!(
+                loaded_streams,
+                vec![
+                    ("FLAC", 44_100, Some(16)),
+                    ("MP3", 44_100, None),
+                    ("FLAC", 96_000, Some(24)),
+                    ("Vorbis", 44_100, None),
+                ]
+            );
+        }
+        Err(AudioError::NoOutputDevice) => {}
+        Err(other) => panic!("unexpected mixed-codec playlist playback error: {other}"),
+    }
+}
