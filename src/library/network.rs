@@ -516,6 +516,9 @@ fn insert_or_update_remote_track(
         .duration
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
 
+    let codec = ScannedAudioFormat::from_path(Path::new(&entry.source_uri))
+        .map_or_else(|| "FLAC".to_string(), |fmt| fmt.to_string());
+
     let new_record = NewTrackRecord {
         source_path: entry.source_uri.clone(),
         title: Some(title),
@@ -526,7 +529,7 @@ fn insert_or_update_remote_track(
         album_id,
         genre: entry.metadata.genre.clone(),
         duration_ms,
-        codec: "FLAC".to_string(),
+        codec,
         sample_rate: entry.metadata.sample_rate,
         bit_depth: entry.metadata.bits_per_sample,
         channels: entry.metadata.channels,
@@ -758,21 +761,18 @@ fn scan_webdav_root(
                 continue;
             }
 
-            let is_flac = Path::new(resolved.path())
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("flac"));
-            if !is_flac {
+            let Some(format) = ScannedAudioFormat::from_path(Path::new(resolved.path())) else {
                 continue;
-            }
+            };
 
             let size_bytes = entry.content_length.unwrap_or(0);
             let metadata = if options.extract_remote_metadata {
-                extract_remote_flac_metadata(resolved.as_str(), username, password, options)
+                extract_remote_audio_metadata(resolved.as_str(), username, password, options)
             } else {
                 TrackMetadata::default()
             };
 
+            let _ = format;
             summary.tracks.push(RemoteTrackEntry {
                 source_uri: resolved.to_string(),
                 root_prefix: root_prefix.clone(),
@@ -793,7 +793,7 @@ fn scan_webdav_root(
     ));
 }
 
-fn extract_remote_flac_metadata(
+fn extract_remote_audio_metadata(
     url: &str,
     username: Option<&str>,
     password: Option<&str>,

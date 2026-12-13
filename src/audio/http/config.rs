@@ -238,15 +238,15 @@ impl HttpStreamMetadata {
     /// Infers a Symphonia container format hint from `Content-Type` or URL path extension.
     pub fn format_hint(&self) -> Option<String> {
         if let Some(ct) = &self.content_type {
-            match ct.as_str() {
-                "audio/flac" | "audio/x-flac" | "application/x-flac" => {
-                    return Some("flac".to_string());
-                }
-                "audio/mpeg" | "audio/mp3" => return Some("mp3".to_string()),
-                "audio/ogg" | "application/ogg" => return Some("ogg".to_string()),
-                "audio/wav" | "audio/x-wav" | "audio/wave" => return Some("wav".to_string()),
-                "audio/aac" | "audio/mp4" => return Some("aac".to_string()),
-                _ => {}
+            let base = ct.split(';').next().unwrap_or(ct).trim();
+            if base.eq_ignore_ascii_case("audio/mp4")
+                || base.eq_ignore_ascii_case("audio/x-m4a")
+                || base.eq_ignore_ascii_case("audio/m4a")
+            {
+                return Some("m4a".to_string());
+            }
+            if let Some(fmt) = crate::audio::AudioFormat::from_mime_type(base) {
+                return Some(fmt.extension().to_string());
             }
         }
 
@@ -254,13 +254,13 @@ impl HttpStreamMetadata {
             && let Some(ext) = std::path::Path::new(parsed.path())
                 .extension()
                 .and_then(|e| e.to_str())
+                .filter(|ext| crate::audio::AudioFormat::from_extension(ext).is_some())
                 .map(str::to_ascii_lowercase)
-            && !ext.is_empty()
         {
             return Some(ext);
         }
 
-        Some("flac".to_string())
+        None
     }
 
     /// Returns explicit HTTP byte-range seeking support status.

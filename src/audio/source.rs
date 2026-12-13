@@ -152,7 +152,7 @@ impl SourceCapabilities {
             seek_behavior: SeekBehavior::NonSeekable,
             content_length: None,
             mime_type: None,
-            format_hint: Some("flac".to_string()),
+            format_hint: None,
             is_local: false,
             stream_title: None,
         }
@@ -277,11 +277,22 @@ impl SourceDescriptor {
             .unwrap_or_else(|| path.to_str().unwrap_or("local_file"))
             .to_string();
 
+        let mut caps = SourceCapabilities::local_file(Some(size_bytes));
+        if let Some(fmt) = super::validation::AudioFormat::from_path(path) {
+            caps = caps.with_mime_type(fmt.mime_type());
+            let ext_hint = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| fmt.extension().to_string());
+            caps = caps.with_format_hint(ext_hint);
+        }
+
         Self {
             id: path.to_string_lossy().to_string(),
             kind: SourceKind::LocalFile,
             display_name,
-            capabilities: SourceCapabilities::local_file(Some(size_bytes)),
+            capabilities: caps,
         }
     }
 

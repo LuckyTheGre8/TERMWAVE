@@ -77,6 +77,65 @@ impl AudioFormat {
         }
     }
 
+    /// Canonical MIME type for this audio format.
+    pub const fn mime_type(self) -> &'static str {
+        match self {
+            Self::Flac => "audio/flac",
+            Self::Wav => "audio/wav",
+            Self::Aiff => "audio/aiff",
+            Self::Mp3 => "audio/mpeg",
+            Self::OggVorbis => "audio/ogg",
+            Self::Alac => "audio/mp4",
+            Self::Aac => "audio/aac",
+        }
+    }
+
+    /// Resolves an HTTP `Content-Type` header value (ignoring parameters like `; charset=...`)
+    /// into a recognized [`AudioFormat`].
+    pub fn from_mime_type(mime: &str) -> Option<Self> {
+        let base = mime.split(';').next()?.trim();
+        if base.eq_ignore_ascii_case("audio/flac")
+            || base.eq_ignore_ascii_case("audio/x-flac")
+            || base.eq_ignore_ascii_case("application/x-flac")
+        {
+            Some(Self::Flac)
+        } else if base.eq_ignore_ascii_case("audio/wav")
+            || base.eq_ignore_ascii_case("audio/x-wav")
+            || base.eq_ignore_ascii_case("audio/wave")
+            || base.eq_ignore_ascii_case("audio/vnd.wave")
+        {
+            Some(Self::Wav)
+        } else if base.eq_ignore_ascii_case("audio/aiff")
+            || base.eq_ignore_ascii_case("audio/x-aiff")
+        {
+            Some(Self::Aiff)
+        } else if base.eq_ignore_ascii_case("audio/mpeg")
+            || base.eq_ignore_ascii_case("audio/mp3")
+            || base.eq_ignore_ascii_case("audio/x-mp3")
+        {
+            Some(Self::Mp3)
+        } else if base.eq_ignore_ascii_case("audio/ogg")
+            || base.eq_ignore_ascii_case("application/ogg")
+            || base.eq_ignore_ascii_case("audio/vorbis")
+            || base.eq_ignore_ascii_case("audio/x-vorbis+ogg")
+        {
+            Some(Self::OggVorbis)
+        } else if base.eq_ignore_ascii_case("audio/alac")
+            || base.eq_ignore_ascii_case("audio/x-alac")
+        {
+            Some(Self::Alac)
+        } else if base.eq_ignore_ascii_case("audio/aac")
+            || base.eq_ignore_ascii_case("audio/aacp")
+            || base.eq_ignore_ascii_case("audio/mp4")
+            || base.eq_ignore_ascii_case("audio/x-m4a")
+            || base.eq_ignore_ascii_case("audio/m4a")
+        {
+            Some(Self::Aac)
+        } else {
+            None
+        }
+    }
+
     /// Returns `true` if `header` begins with a valid container magic signature for `self`.
     pub fn has_valid_magic_prefix(self, header: &[u8]) -> bool {
         match self {

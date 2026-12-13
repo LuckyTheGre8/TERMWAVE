@@ -1151,4 +1151,97 @@ mod tests {
         let _ = done_tx.send(());
         server.join().unwrap();
     }
+
+    #[test]
+    fn streams_mp3_ogg_and_aiff_over_http_with_mime_probing_and_range_seeking() {
+        let cases: &[(&str, &str, &str, &str)] = &[
+            ("sine_vbr_44100_stereo.mp3", "audio/mpeg", "mp3", "MP3"),
+            ("sine_44100_stereo.ogg", "audio/ogg", "ogg", "Vorbis"),
+            ("sine_16bit_44100_stereo.aiff", "audio/aiff", "aiff", "PCM"),
+        ];
+
+        for (fixture_name, mime, expected_hint, expected_codec) in cases {
+            let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join("fixtures")
+                .join(fixture_name);
+            let payload = std::fs::read(fixture).expect("read codec fixture");
+            let total = payload.len();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_srv = Arc::clone(&stop);
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind multi-codec HTTP port");
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body_clone = payload.clone();
+            let mime_str = mime.to_string();
+
+            let server = thread::spawn(move || {
+                while !stop_srv.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let mut buf = [0_u8; 4096];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                continue;
+                            }
+                            let req = String::from_utf8_lossy(&buf[..n]);
+                            let range_start = req
+                                .lines()
+                                .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                                .and_then(|l| l.split_once("bytes="))
+                                .and_then(|(_, r)| r.split_once('-'))
+                                .and_then(|(s, _)| s.trim().parse::<usize>().ok());
+
+                            if let Some(start) = range_start {
+                                let start = start.min(body_clone.len().saturating_sub(1));
+                                let end = body_clone.len().saturating_sub(1);
+                                let slice = &body_clone[start..=end];
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nContent-Type: {mime_str}\r\nConnection: close\r\n\r\n",
+                                    slice.len()
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let _ = stream.write_all(slice);
+                            } else {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nContent-Type: {mime_str}\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(hdr.as_bytes());
+                                let _ = stream.write_all(&body_clone);
+                            }
+                            let _ = stream.flush();
+                        }
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            // Note: extensionless endpoint `/stream` relies solely on HTTP Content-Type probing!
+            let url = format!("http://{addr}/stream");
+            let source = HttpStreamSource::open_with_config(&url, test_config())
+                .expect("open extensionless MIME-probed stream");
+            let caps = source.capabilities();
+            assert_eq!(caps.mime_type.as_deref(), Some(*mime));
+            assert_eq!(caps.format_hint.as_deref(), Some(*expected_hint));
+            assert!(caps.is_seekable);
+
+            let mut decoder = FlacDecoder::from_audio_source(Box::new(source))
+                .expect("decode remote multi-codec");
+            assert_eq!(decoder.stream_info().codec, *expected_codec);
+            let first = decoder.decode_next().unwrap().expect("initial chunk");
+            assert!(!first.is_empty());
+
+            let landed = decoder.seek(Duration::from_millis(120)).unwrap();
+            assert!(landed <= Duration::from_millis(260));
+            while decoder.decode_next().unwrap().is_some() {}
+
+            stop.store(true, Ordering::Release);
+            server.join().unwrap();
+        }
+    }
 }
