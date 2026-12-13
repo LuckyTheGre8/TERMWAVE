@@ -4,6 +4,7 @@
 //! internal trait boundaries (`AudioOutputBackend`, `AudioOutputStream`,
 //! `OutputPlayerSink`) so higher-level playback and UI code remain OS-agnostic.
 
+mod alsa_exclusive;
 mod cpal_backend;
 #[cfg(windows)]
 mod wasapi_exclusive;
@@ -266,13 +267,13 @@ pub(crate) trait AudioOutputBackend: Send + Sync {
 
 /// Wrapper stream preserving shared CPAL playback while recording why an exclusive
 /// backend attempt fell back to [`OutputMode::Shared`].
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 pub(crate) struct FallbackOutputStream {
     inner: Box<dyn AudioOutputStream>,
     info: OutputDeviceInfo,
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 impl FallbackOutputStream {
     pub(crate) fn new(inner: Box<dyn AudioOutputStream>, fallback_reason: String) -> Self {
         let mut info = inner.device_info().clone();
@@ -364,7 +365,12 @@ impl AudioOutput {
     ) -> Result<Self, AudioError> {
         #[cfg(windows)]
         let host_backend = wasapi_exclusive::WasapiExclusiveBackend::new(CpalAudioOutputBackend);
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        let host_backend = alsa_exclusive::LinuxExclusiveBackend::new(
+            CpalAudioOutputBackend,
+            alsa_exclusive::SysLinuxHardwareProber,
+        );
+        #[cfg(not(any(windows, target_os = "linux")))]
         let host_backend = CpalAudioOutputBackend;
         Self::open_with_backend(
             &host_backend,
@@ -424,7 +430,15 @@ pub fn query_device_capabilities(
         wasapi_exclusive::WasapiExclusiveBackend::new(CpalAudioOutputBackend)
             .query_capabilities(preferred_device, backend)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        alsa_exclusive::LinuxExclusiveBackend::new(
+            CpalAudioOutputBackend,
+            alsa_exclusive::SysLinuxHardwareProber,
+        )
+        .query_capabilities(preferred_device, backend)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         CpalAudioOutputBackend.query_capabilities(preferred_device, backend)
     }

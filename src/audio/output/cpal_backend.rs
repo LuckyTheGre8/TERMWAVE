@@ -281,6 +281,11 @@ struct RodioPlayerSink {
     player: Player,
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn wrap_rodio_player(player: Player) -> OutputPlayer {
+    OutputPlayer::new(Box::new(RodioPlayerSink { player }))
+}
+
 impl OutputPlayerSink for RodioPlayerSink {
     fn append_source(&self, source: Box<dyn Source<Item = f32> + Send>) {
         self.player.append(source);
