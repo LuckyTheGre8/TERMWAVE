@@ -1244,4 +1244,39 @@ mod tests {
         assert!(landed <= Duration::from_millis(130));
         while decoder.decode_next().unwrap().is_some() {}
     }
+
+    #[test]
+    fn decodes_seeks_and_extracts_tags_from_cbr_and_vbr_mp3_fixtures() {
+        for (fixture, expected_title) in [
+            ("sine_cbr_44100_stereo.mp3", "MP3 CBR"),
+            ("sine_vbr_44100_stereo.mp3", "MP3 VBR"),
+        ] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join("fixtures")
+                .join(fixture);
+            let mut decoder = AudioDecoder::open(&path).expect("MP3 fixture should open");
+
+            let info = decoder.stream_info().clone();
+            assert_eq!(info.codec, "MP3");
+            assert_eq!(info.sample_rate, 44_100);
+            assert_eq!(info.channels, 2);
+            assert_eq!(info.bits_per_sample, None);
+            assert_eq!(info.bit_depth_label(), "Unavailable");
+            assert!(info.seekable);
+            assert!(info.duration.is_some());
+
+            let meta = crate::metadata::extract_metadata(&path).expect("ID3 tags should extract");
+            assert_eq!(meta.title.as_deref(), Some(expected_title));
+            assert_eq!(meta.artist.as_deref(), Some("Termwave"));
+            assert_eq!(meta.album.as_deref(), Some("Lossy Fixtures"));
+
+            let first = decoder.decode_next().unwrap().expect("first MP3 frame");
+            assert!(!first.is_empty());
+
+            let landed = decoder.seek(Duration::from_millis(150)).unwrap();
+            assert!(landed <= Duration::from_millis(220));
+            while decoder.decode_next().unwrap().is_some() {}
+        }
+    }
 }

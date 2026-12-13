@@ -2249,3 +2249,29 @@ fn plays_aiff_lossless_file_and_verifies_tags_and_telemetry() {
         Err(other) => panic!("unexpected AIFF playback error: {other}"),
     }
 }
+
+#[test]
+fn plays_mp3_file_with_honest_lossy_telemetry_and_no_bit_depth() {
+    let mp3_path = fixture_path("sine_vbr_44100_stereo.mp3");
+    let controller = PlaybackController::new();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut loaded_info = None;
+
+    match play_local_flac_with_controller(&mp3_path, controller, shutdown, |event| {
+        if let PlaybackEvent::TrackLoaded(info) = event {
+            loaded_info = Some(info);
+        }
+    }) {
+        Ok(summary) => {
+            assert_eq!(summary.final_state, PlaybackState::Ended);
+            let info = loaded_info.expect("TrackLoaded should fire for MP3");
+            assert_eq!(info.file.format, termwave::audio::AudioFormat::Mp3);
+            assert_eq!(info.stream.codec, "MP3");
+            assert_eq!(info.stream.bits_per_sample, None);
+            assert_eq!(info.stream.sample_rate, 44_100);
+            assert_eq!(info.metadata.title.as_deref(), Some("MP3 VBR"));
+        }
+        Err(AudioError::NoOutputDevice) => {}
+        Err(other) => panic!("unexpected MP3 playback error: {other}"),
+    }
+}
