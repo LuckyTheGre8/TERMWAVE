@@ -1215,4 +1215,33 @@ mod tests {
             while decoder.decode_next().unwrap().is_some() {}
         }
     }
+
+    #[test]
+    fn decodes_seeks_and_extracts_tags_from_aiff_lossless_fixture() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("sine_16bit_44100_stereo.aiff");
+        let mut decoder = AudioDecoder::open(&path).expect("AIFF fixture should open");
+
+        let info = decoder.stream_info().clone();
+        assert_eq!(info.codec, "PCM");
+        assert_eq!(info.sample_rate, 44_100);
+        assert_eq!(info.channels, 2);
+        assert_eq!(info.bits_per_sample, Some(16));
+        assert!(info.seekable);
+        assert!(info.duration.is_some());
+
+        let meta = crate::metadata::extract_metadata(&path).expect("AIFF tags should extract");
+        assert_eq!(meta.title.as_deref(), Some("AIFF Sine"));
+        assert_eq!(meta.artist.as_deref(), Some("Termwave"));
+        assert_eq!(meta.album.as_deref(), Some("Lossless Fixtures"));
+
+        let first = decoder.decode_next().unwrap().expect("first AIFF chunk");
+        assert!(!first.is_empty());
+
+        let landed = decoder.seek(Duration::from_millis(120)).unwrap();
+        assert!(landed <= Duration::from_millis(130));
+        while decoder.decode_next().unwrap().is_some() {}
+    }
 }

@@ -2223,3 +2223,29 @@ fn plays_16bit_24bit_and_32bit_wav_files_to_completion_and_seeks() {
 
     let _ = fs::remove_dir_all(&temp_dir);
 }
+
+#[test]
+fn plays_aiff_lossless_file_and_verifies_tags_and_telemetry() {
+    let aiff_path = fixture_path("sine_16bit_44100_stereo.aiff");
+    let controller = PlaybackController::new();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut loaded_info = None;
+
+    match play_local_flac_with_controller(&aiff_path, controller, shutdown, |event| {
+        if let PlaybackEvent::TrackLoaded(info) = event {
+            loaded_info = Some(info);
+        }
+    }) {
+        Ok(summary) => {
+            assert_eq!(summary.final_state, PlaybackState::Ended);
+            let info = loaded_info.expect("TrackLoaded should fire for AIFF");
+            assert_eq!(info.file.format, termwave::audio::AudioFormat::Aiff);
+            assert_eq!(info.stream.codec, "PCM");
+            assert_eq!(info.stream.bits_per_sample, Some(16));
+            assert_eq!(info.stream.sample_rate, 44_100);
+            assert_eq!(info.metadata.title.as_deref(), Some("AIFF Sine"));
+        }
+        Err(AudioError::NoOutputDevice) => {}
+        Err(other) => panic!("unexpected AIFF playback error: {other}"),
+    }
+}
