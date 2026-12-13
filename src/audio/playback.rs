@@ -87,7 +87,11 @@ pub struct PlaybackSnapshot {
     pub resample_quality: ResampleQuality,
     /// Whether software resampling is currently active for the loaded track.
     pub software_resampling_active: bool,
-    /// Error description recorded when playback enters [`PlaybackState::Error`].
+    /// `true` when playback was safely paused due to an output device disconnect.
+    pub device_disconnected: bool,
+    /// Whether automatic resume on device reconnect/restore is enabled (`false` by default).
+    pub auto_reconnect: bool,
+    /// Error description recorded when playback enters [`PlaybackState::Error`] or device disconnect.
     pub last_error: Option<String>,
 }
 
@@ -183,6 +187,10 @@ struct ControllerInner {
     output_backend: OutputBackend,
     output_mode: OutputMode,
     resample_quality: ResampleQuality,
+    auto_reconnect: bool,
+    device_disconnected: bool,
+    reconnect_requested: bool,
+    disconnected_resume_position: Option<Duration>,
     seek_capabilities: SeekCapabilities,
     seek_coordinator: Option<Arc<SeekCoordinator>>,
     resume_after_seek: PlaybackState,
@@ -210,6 +218,7 @@ enum TrackEndOutcome {
 
 enum TrackWaitOutcome {
     SwitchTrack,
+    ReconnectRequired { resume_position: Duration },
     Stopped(PlaybackSummary),
     Ended(PlaybackSummary),
 }
@@ -289,6 +298,10 @@ impl ControllerInner {
                 self.state
             )));
         }
+        if self.device_disconnected {
+            self.reconnect_requested = true;
+            return Ok(());
+        }
         self.state.transition_to(PlaybackState::Playing)?;
         if let Some(player) = &self.player {
             player.play();
@@ -322,6 +335,9 @@ impl ControllerInner {
         }
 
         self.stop_requested = true;
+        self.device_disconnected = false;
+        self.reconnect_requested = false;
+        self.disconnected_resume_position = None;
         self.track_info = None;
         self.preloaded_next = None;
         self.last_error = None;
@@ -522,6 +538,8 @@ impl ControllerInner {
                     track.output.sample_rate,
                 )
             }),
+            device_disconnected: self.device_disconnected,
+            auto_reconnect: self.auto_reconnect,
             last_error: self.last_error.clone(),
         }
     }
@@ -952,6 +970,9 @@ impl PlaybackController {
         };
 
         // A stale preload would resurrect the previous "next" track.
+        inner.device_disconnected = false;
+        inner.reconnect_requested = false;
+        inner.disconnected_resume_position = None;
         inner.preloaded_next = None;
         self.commit_and_notify(inner);
         Ok(index)
@@ -1258,6 +1279,99 @@ impl PlaybackController {
         self.commit_and_notify(inner);
     }
 
+    /// Returns whether automatic resume onto reconnected output devices is enabled (`false` by default).
+    pub fn auto_reconnect(&self) -> bool {
+        self.lock_inner().auto_reconnect
+    }
+
+    /// Configures automatic resume onto newly connected/restored output devices (`false` by default).
+    pub fn set_auto_reconnect(&self, enabled: bool) {
+        let mut inner = self.lock_inner();
+        inner.auto_reconnect = enabled;
+        self.commit_and_notify(inner);
+    }
+
+    /// Returns `true` when playback was safely paused due to an output device disconnect.
+    pub fn is_device_disconnected(&self) -> bool {
+        self.lock_inner().device_disconnected
+    }
+
+    /// Safely pauses active playback on device disconnection, preserving exact position and queue
+    /// index without skipping tracks or triggering loud reconnect pops.
+    pub(crate) fn handle_device_disconnect(&self, diagnostic: &str) -> Duration {
+        let pos = self.position();
+        self.handle_device_disconnect_at(diagnostic, pos)
+    }
+
+    fn handle_device_disconnect_at(&self, diagnostic: &str, position: Duration) -> Duration {
+        let mut inner = self.lock_inner();
+        let _ = inner.pause_active_timer();
+        inner.accumulated_elapsed = position;
+        inner.active_since = None;
+        if let Some(player) = inner.player.take() {
+            player.pause();
+            drop(player);
+        }
+        if let Some(signal) = &inner.stop_signal {
+            signal.store(true, Ordering::Release);
+        }
+        let sanitized = crate::logging::redact_sensitive_text(diagnostic);
+        tracing::warn!(
+            diagnostic = %sanitized,
+            position_ms = position.as_millis() as u64,
+            "audio output device disconnected; pausing playback safely"
+        );
+        inner.device_disconnected = true;
+        inner.reconnect_requested = false;
+        inner.disconnected_resume_position = Some(position);
+        inner.last_error = Some(sanitized);
+        if matches!(
+            inner.state,
+            PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Seeking
+        ) {
+            let _ = inner.state.transition_to(PlaybackState::Paused);
+        } else if inner.state == PlaybackState::Loading {
+            inner.state = PlaybackState::Paused;
+        }
+        inner.pending_events.push_back(PlaybackState::Paused);
+        self.commit_and_notify(inner);
+        position
+    }
+
+    pub(crate) fn request_reconnect(&self) {
+        let mut inner = self.lock_inner();
+        if inner.device_disconnected && inner.state == PlaybackState::Paused {
+            inner.reconnect_requested = true;
+            self.commit_and_notify(inner);
+        }
+    }
+
+    pub(crate) fn take_reconnect_request(&self) -> Option<Duration> {
+        let mut inner = self.lock_inner();
+        if inner.reconnect_requested && inner.device_disconnected {
+            inner.reconnect_requested = false;
+            Some(
+                inner
+                    .disconnected_resume_position
+                    .unwrap_or(inner.accumulated_elapsed),
+            )
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_device_disconnected(&self) {
+        let mut inner = self.lock_inner();
+        if inner.device_disconnected || inner.reconnect_requested {
+            inner.device_disconnected = false;
+            inner.reconnect_requested = false;
+            inner.disconnected_resume_position = None;
+            inner.last_error = None;
+            self.commit_and_notify(inner);
+        }
+    }
+
     /// Increases volume by the default 5% step, clamped safely at unity gain (`1.0`).
     pub fn increase_volume(&self) -> f32 {
         self.adjust_volume(DEFAULT_VOLUME_STEP)
@@ -1534,7 +1648,14 @@ impl PlaybackController {
 
     fn take_track_switch(&self) -> bool {
         let mut inner = self.lock_inner();
-        std::mem::take(&mut inner.track_switch_requested)
+        let switched = std::mem::take(&mut inner.track_switch_requested);
+        if switched && inner.device_disconnected {
+            inner.device_disconnected = false;
+            inner.reconnect_requested = false;
+            inner.disconnected_resume_position = None;
+            inner.last_error = None;
+        }
+        switched
     }
 
     fn current_queue_track(&self) -> Option<PathBuf> {
@@ -1567,10 +1688,11 @@ impl PlaybackController {
         inner.stop_requested || inner.track_switch_requested
     }
 
-    fn start_playing(
+    fn start_playing_at(
         &self,
         player: OutputPlayer,
         shutdown: &AtomicBool,
+        elapsed_offset: Duration,
     ) -> Result<bool, AudioError> {
         let mut inner = self.lock_inner();
         if inner.stop_requested || inner.track_switch_requested || shutdown.load(Ordering::Acquire)
@@ -1582,8 +1704,11 @@ impl PlaybackController {
         inner.state.transition_to(PlaybackState::Playing)?;
         player.set_volume(inner.volume.effective_level());
         inner.player = Some(player);
+        inner.device_disconnected = false;
+        inner.reconnect_requested = false;
+        inner.disconnected_resume_position = None;
         inner.last_error = None;
-        inner.accumulated_elapsed = Duration::ZERO;
+        inner.accumulated_elapsed = elapsed_offset;
         inner.active_since = Some(Instant::now());
         self.commit_and_notify(inner);
         Ok(true)
@@ -1868,12 +1993,14 @@ pub fn play_http_flac_with_controller(
                 &mut on_event,
             ) {
                 TrackWaitOutcome::Ended(summary) | TrackWaitOutcome::Stopped(summary) => summary,
-                TrackWaitOutcome::SwitchTrack => unreachable!(),
+                TrackWaitOutcome::SwitchTrack | TrackWaitOutcome::ReconnectRequired { .. } => {
+                    unreachable!()
+                }
             },
         );
     }
 
-    let http_source = match HttpStreamSource::open_with_config(url, config) {
+    let http_source = match HttpStreamSource::open_with_config(url, config.clone()) {
         Ok(src) => src,
         Err(err) => return Err(fail_and_emit(&controller, err, &mut on_event)),
     };
@@ -1888,13 +2015,15 @@ pub fn play_http_flac_with_controller(
                 &mut on_event,
             ) {
                 TrackWaitOutcome::Ended(summary) | TrackWaitOutcome::Stopped(summary) => summary,
-                TrackWaitOutcome::SwitchTrack => unreachable!(),
+                TrackWaitOutcome::SwitchTrack | TrackWaitOutcome::ReconnectRequired { .. } => {
+                    unreachable!()
+                }
             },
         );
     }
 
     let buffer_consumer = http_source.buffer_consumer();
-    let (decoder, metadata, source_desc) = match http_source.into_decoder_and_metadata() {
+    let (mut decoder, metadata, source_desc) = match http_source.into_decoder_and_metadata() {
         Ok(parts) => parts,
         Err(err) => return Err(fail_and_emit(&controller, err, &mut on_event)),
     };
@@ -1907,25 +2036,71 @@ pub fn play_http_flac_with_controller(
     };
 
     let mut shared_output = None;
-    match play_decoded_track(
-        validated,
-        source_desc,
-        decoder,
-        stream_info,
-        metadata,
-        Some(buffer_consumer),
-        &controller,
-        &shutdown,
-        &mut shared_output,
-        &mut on_event,
-    )? {
-        TrackWaitOutcome::Ended(summary) | TrackWaitOutcome::Stopped(summary) => Ok(summary),
-        TrackWaitOutcome::SwitchTrack => Ok(PlaybackSummary {
-            final_state: PlaybackState::Stopped,
-            elapsed: controller.position(),
-            stream: AudioStreamInfo::uninitialized(),
-            output: OutputDeviceInfo::uninitialized(),
-        }),
+    let mut resume_pos: Option<Duration> = None;
+    loop {
+        match play_decoded_track(
+            validated.clone(),
+            source_desc.clone(),
+            decoder,
+            stream_info.clone(),
+            metadata.clone(),
+            Some(buffer_consumer.clone()),
+            &controller,
+            &shutdown,
+            &mut shared_output,
+            resume_pos,
+            &mut on_event,
+        )? {
+            TrackWaitOutcome::ReconnectRequired { resume_position } => {
+                match wait_for_device_reconnect(
+                    &controller,
+                    &shutdown,
+                    &stream_info,
+                    resume_position,
+                    &mut on_event,
+                ) {
+                    ReconnectWaitOutcome::Ready(pos) => {
+                        let reopened = match HttpStreamSource::open_with_config(url, config.clone())
+                        {
+                            Ok(src) => src,
+                            Err(err) => return Err(fail_and_emit(&controller, err, &mut on_event)),
+                        };
+                        let (next_dec, _, _) = match reopened.into_decoder_and_metadata() {
+                            Ok(parts) => parts,
+                            Err(err) => return Err(fail_and_emit(&controller, err, &mut on_event)),
+                        };
+                        decoder = next_dec;
+                        resume_pos = Some(pos);
+                        continue;
+                    }
+                    ReconnectWaitOutcome::Done(done) => match *done {
+                        TrackWaitOutcome::Stopped(summary) | TrackWaitOutcome::Ended(summary) => {
+                            return Ok(summary);
+                        }
+                        TrackWaitOutcome::SwitchTrack
+                        | TrackWaitOutcome::ReconnectRequired { .. } => {
+                            return Ok(PlaybackSummary {
+                                final_state: PlaybackState::Stopped,
+                                elapsed: controller.position(),
+                                stream: AudioStreamInfo::uninitialized(),
+                                output: OutputDeviceInfo::uninitialized(),
+                            });
+                        }
+                    },
+                }
+            }
+            TrackWaitOutcome::Ended(summary) | TrackWaitOutcome::Stopped(summary) => {
+                return Ok(summary);
+            }
+            TrackWaitOutcome::SwitchTrack => {
+                return Ok(PlaybackSummary {
+                    final_state: PlaybackState::Stopped,
+                    elapsed: controller.position(),
+                    stream: AudioStreamInfo::uninitialized(),
+                    output: OutputDeviceInfo::uninitialized(),
+                });
+            }
+        }
     }
 }
 
@@ -1967,12 +2142,14 @@ pub fn play_network_flac_with_controller(
                 &mut on_event,
             ) {
                 TrackWaitOutcome::Ended(summary) | TrackWaitOutcome::Stopped(summary) => summary,
-                TrackWaitOutcome::SwitchTrack => unreachable!(),
+                TrackWaitOutcome::SwitchTrack | TrackWaitOutcome::ReconnectRequired { .. } => {
+                    unreachable!()
+                }
             },
         );
     }
 
-    let net_source = match NetworkFileSource::open_with_config(location, config) {
+    let net_source = match NetworkFileSource::open_with_config(location, config.clone()) {
         Ok(src) => src,
         Err(err) => return Err(fail_and_emit(&controller, err, &mut on_event)),
     };
@@ -1987,13 +2164,15 @@ pub fn play_network_flac_with_controller(
                 &mut on_event,
             ) {
                 TrackWaitOutcome::Ended(summary) | TrackWaitOutcome::Stopped(summary) => summary,
-                TrackWaitOutcome::SwitchTrack => unreachable!(),
+                TrackWaitOutcome::SwitchTrack | TrackWaitOutcome::ReconnectRequired { .. } => {
+                    unreachable!()
+                }
             },
         );
     }
 
     let buffer_consumer = net_source.buffer_consumer();
-    let (decoder, metadata, source_desc, validated_opt) =
+    let (mut decoder, metadata, source_desc, validated_opt) =
         match net_source.into_decoder_and_metadata() {
             Ok(parts) => parts,
             Err(err) => return Err(fail_and_emit(&controller, err, &mut on_event)),
@@ -2007,25 +2186,73 @@ pub fn play_network_flac_with_controller(
     });
 
     let mut shared_output = None;
-    match play_decoded_track(
-        validated,
-        source_desc,
-        decoder,
-        stream_info,
-        metadata,
-        buffer_consumer,
-        &controller,
-        &shutdown,
-        &mut shared_output,
-        &mut on_event,
-    )? {
-        TrackWaitOutcome::Ended(summary) | TrackWaitOutcome::Stopped(summary) => Ok(summary),
-        TrackWaitOutcome::SwitchTrack => Ok(PlaybackSummary {
-            final_state: PlaybackState::Stopped,
-            elapsed: controller.position(),
-            stream: AudioStreamInfo::uninitialized(),
-            output: OutputDeviceInfo::uninitialized(),
-        }),
+    let mut resume_pos: Option<Duration> = None;
+    loop {
+        match play_decoded_track(
+            validated.clone(),
+            source_desc.clone(),
+            decoder,
+            stream_info.clone(),
+            metadata.clone(),
+            buffer_consumer.clone(),
+            &controller,
+            &shutdown,
+            &mut shared_output,
+            resume_pos,
+            &mut on_event,
+        )? {
+            TrackWaitOutcome::ReconnectRequired { resume_position } => {
+                match wait_for_device_reconnect(
+                    &controller,
+                    &shutdown,
+                    &stream_info,
+                    resume_position,
+                    &mut on_event,
+                ) {
+                    ReconnectWaitOutcome::Ready(pos) => {
+                        let reopened =
+                            match NetworkFileSource::open_with_config(location, config.clone()) {
+                                Ok(src) => src,
+                                Err(err) => {
+                                    return Err(fail_and_emit(&controller, err, &mut on_event));
+                                }
+                            };
+                        let (next_dec, _, _, _) = match reopened.into_decoder_and_metadata() {
+                            Ok(parts) => parts,
+                            Err(err) => return Err(fail_and_emit(&controller, err, &mut on_event)),
+                        };
+                        decoder = next_dec;
+                        resume_pos = Some(pos);
+                        continue;
+                    }
+                    ReconnectWaitOutcome::Done(done) => match *done {
+                        TrackWaitOutcome::Stopped(summary) | TrackWaitOutcome::Ended(summary) => {
+                            return Ok(summary);
+                        }
+                        TrackWaitOutcome::SwitchTrack
+                        | TrackWaitOutcome::ReconnectRequired { .. } => {
+                            return Ok(PlaybackSummary {
+                                final_state: PlaybackState::Stopped,
+                                elapsed: controller.position(),
+                                stream: AudioStreamInfo::uninitialized(),
+                                output: OutputDeviceInfo::uninitialized(),
+                            });
+                        }
+                    },
+                }
+            }
+            TrackWaitOutcome::Ended(summary) | TrackWaitOutcome::Stopped(summary) => {
+                return Ok(summary);
+            }
+            TrackWaitOutcome::SwitchTrack => {
+                return Ok(PlaybackSummary {
+                    final_state: PlaybackState::Stopped,
+                    elapsed: controller.position(),
+                    stream: AudioStreamInfo::uninitialized(),
+                    output: OutputDeviceInfo::uninitialized(),
+                });
+            }
+        }
     }
 }
 
@@ -2100,6 +2327,7 @@ pub fn play_spanned_playlist_with_controller(
             TrackWaitOutcome::Stopped(summary) | TrackWaitOutcome::Ended(summary) => {
                 return Ok(summary);
             }
+            TrackWaitOutcome::ReconnectRequired { .. } => unreachable!(),
         }
     }
 }
@@ -2148,6 +2376,7 @@ pub fn play_local_playlist_with_controller<P: AsRef<Path>>(
             TrackWaitOutcome::Stopped(summary) | TrackWaitOutcome::Ended(summary) => {
                 return Ok(summary);
             }
+            TrackWaitOutcome::ReconnectRequired { .. } => unreachable!(),
         }
     }
 }
@@ -2160,48 +2389,13 @@ fn play_single_queue_track(
     shared_output: &mut Option<AudioOutput>,
     on_event: &mut impl FnMut(PlaybackEvent),
 ) -> Result<TrackWaitOutcome, AudioError> {
-    on_event(PlaybackEvent::StateChanged(PlaybackState::Loading));
+    let mut next_preloaded = preloaded;
+    let mut reconnect_resume: Option<Duration> = None;
 
-    if should_stop_now(controller, shutdown) {
-        return Ok(stop_before_worker(
-            controller,
-            shared_output.take(),
-            AudioStreamInfo::uninitialized(),
-            OutputDeviceInfo::uninitialized(),
-            on_event,
-        ));
-    }
-    if controller.take_track_switch() {
-        return Ok(TrackWaitOutcome::SwitchTrack);
-    }
-
-    let (validated, source_desc, decoder, stream_info, metadata) = if let Some(pre) = preloaded {
-        (
-            pre.file,
-            pre.source,
-            pre.decoder,
-            pre.stream_info,
-            pre.metadata,
-        )
-    } else {
-        let source = match LocalFileSource::open(path) {
-            Ok(src) => src,
-            Err(err) => {
-                if should_stop_now(controller, shutdown) {
-                    return Ok(stop_before_worker(
-                        controller,
-                        shared_output.take(),
-                        AudioStreamInfo::uninitialized(),
-                        OutputDeviceInfo::uninitialized(),
-                        on_event,
-                    ));
-                }
-                if controller.take_track_switch() {
-                    return Ok(TrackWaitOutcome::SwitchTrack);
-                }
-                return Err(fail_and_emit(controller, err, on_event));
-            }
-        };
+    loop {
+        if reconnect_resume.is_none() {
+            on_event(PlaybackEvent::StateChanged(PlaybackState::Loading));
+        }
 
         if should_stop_now(controller, shutdown) {
             return Ok(stop_before_worker(
@@ -2216,11 +2410,35 @@ fn play_single_queue_track(
             return Ok(TrackWaitOutcome::SwitchTrack);
         }
 
-        let validated = source.validated().clone();
-        let source_desc = source.descriptor();
-        let decoder = match FlacDecoder::from_audio_source(Box::new(source)) {
-            Ok(dec) => dec,
-            Err(err) => {
+        let (validated, source_desc, decoder, stream_info, metadata) =
+            if let Some(pre) = next_preloaded.take() {
+                (
+                    pre.file,
+                    pre.source,
+                    pre.decoder,
+                    pre.stream_info,
+                    pre.metadata,
+                )
+            } else {
+                let source = match LocalFileSource::open(path) {
+                    Ok(src) => src,
+                    Err(err) => {
+                        if should_stop_now(controller, shutdown) {
+                            return Ok(stop_before_worker(
+                                controller,
+                                shared_output.take(),
+                                AudioStreamInfo::uninitialized(),
+                                OutputDeviceInfo::uninitialized(),
+                                on_event,
+                            ));
+                        }
+                        if controller.take_track_switch() {
+                            return Ok(TrackWaitOutcome::SwitchTrack);
+                        }
+                        return Err(fail_and_emit(controller, err, on_event));
+                    }
+                };
+
                 if should_stop_now(controller, shutdown) {
                     return Ok(stop_before_worker(
                         controller,
@@ -2233,40 +2451,150 @@ fn play_single_queue_track(
                 if controller.take_track_switch() {
                     return Ok(TrackWaitOutcome::SwitchTrack);
                 }
-                return Err(fail_and_emit(controller, err, on_event));
+
+                let validated = source.validated().clone();
+                let source_desc = source.descriptor();
+                let decoder = match FlacDecoder::from_audio_source(Box::new(source)) {
+                    Ok(dec) => dec,
+                    Err(err) => {
+                        if should_stop_now(controller, shutdown) {
+                            return Ok(stop_before_worker(
+                                controller,
+                                shared_output.take(),
+                                AudioStreamInfo::uninitialized(),
+                                OutputDeviceInfo::uninitialized(),
+                                on_event,
+                            ));
+                        }
+                        if controller.take_track_switch() {
+                            return Ok(TrackWaitOutcome::SwitchTrack);
+                        }
+                        return Err(fail_and_emit(controller, err, on_event));
+                    }
+                };
+
+                let stream_info = decoder.stream_info().clone();
+                let metadata = crate::metadata::extract_metadata_or_default(&validated.path);
+                (validated, source_desc, decoder, stream_info, metadata)
+            };
+
+        match play_decoded_track(
+            validated,
+            source_desc,
+            decoder,
+            stream_info.clone(),
+            metadata,
+            None,
+            controller,
+            shutdown,
+            shared_output,
+            reconnect_resume,
+            on_event,
+        )? {
+            TrackWaitOutcome::ReconnectRequired { resume_position } => {
+                match wait_for_device_reconnect(
+                    controller,
+                    shutdown,
+                    &stream_info,
+                    resume_position,
+                    on_event,
+                ) {
+                    ReconnectWaitOutcome::Ready(pos) => {
+                        reconnect_resume = Some(pos);
+                        continue;
+                    }
+                    ReconnectWaitOutcome::Done(outcome) => return Ok(*outcome),
+                }
             }
-        };
+            other => return Ok(other),
+        }
+    }
+}
 
-        let stream_info = decoder.stream_info().clone();
-        let metadata = crate::metadata::extract_metadata_or_default(&validated.path);
-        (validated, source_desc, decoder, stream_info, metadata)
-    };
+enum ReconnectWaitOutcome {
+    Ready(Duration),
+    Done(Box<TrackWaitOutcome>),
+}
 
-    play_decoded_track(
-        validated,
-        source_desc,
-        decoder,
-        stream_info,
-        metadata,
-        None,
-        controller,
-        shutdown,
-        shared_output,
-        on_event,
-    )
+fn detect_reconnect_device_available(preferred_device: Option<&str>) -> bool {
+    match preferred_device.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) if super::output::is_output_device_available(name) => true,
+        _ => super::output::enumerate_output_devices().is_ok_and(|devs| !devs.is_empty()),
+    }
+}
+
+fn wait_for_device_reconnect(
+    controller: &PlaybackController,
+    shutdown: &AtomicBool,
+    stream_info: &AudioStreamInfo,
+    resume_position: Duration,
+    on_event: &mut impl FnMut(PlaybackEvent),
+) -> ReconnectWaitOutcome {
+    loop {
+        controller.drain_pending_events(on_event);
+        if should_stop_now(controller, shutdown) {
+            return ReconnectWaitOutcome::Done(Box::new(stop_before_worker(
+                controller,
+                None,
+                stream_info.clone(),
+                OutputDeviceInfo::uninitialized(),
+                on_event,
+            )));
+        }
+        if controller.take_track_switch() {
+            return ReconnectWaitOutcome::Done(Box::new(TrackWaitOutcome::SwitchTrack));
+        }
+        if controller.auto_reconnect()
+            && detect_reconnect_device_available(controller.output_device_preference().as_deref())
+        {
+            controller.request_reconnect();
+        }
+        if let Some(pos) = controller.take_reconnect_request() {
+            return ReconnectWaitOutcome::Ready(pos.max(resume_position));
+        }
+        controller.wait_poll_or_event(Duration::from_millis(120));
+    }
+}
+
+fn attempt_reconnect_open<T, F>(
+    preferred_device: Option<&str>,
+    is_reconnect: bool,
+    mut opener: F,
+) -> Result<T, AudioError>
+where
+    F: FnMut(Option<&str>) -> Result<T, AudioError>,
+{
+    match opener(preferred_device) {
+        Ok(out) => Ok(out),
+        Err(err)
+            if is_reconnect
+                && preferred_device.is_some()
+                && (err.is_transient_device_lost()
+                    || matches!(err, AudioError::NoOutputDevice)) =>
+        {
+            tracing::info!(
+                device = preferred_device.unwrap_or_default(),
+                reason = %err,
+                "preferred output device still unavailable during reconnect; trying default system output device"
+            );
+            opener(None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn play_decoded_track(
     validated: ValidatedAudioFile,
     source_desc: SourceDescriptor,
-    decoder: FlacDecoder,
+    mut decoder: FlacDecoder,
     stream_info: AudioStreamInfo,
     metadata: crate::metadata::TrackMetadata,
     buffer_consumer: Option<StreamBufferConsumer>,
     controller: &PlaybackController,
     shutdown: &AtomicBool,
     shared_output: &mut Option<AudioOutput>,
+    reconnect_resume: Option<Duration>,
     on_event: &mut impl FnMut(PlaybackEvent),
 ) -> Result<TrackWaitOutcome, AudioError> {
     if should_stop_now(controller, shutdown) {
@@ -2322,13 +2650,19 @@ fn play_decoded_track(
     let output = match reusable_output {
         Some(out) => out,
         None => {
-            let opened = match AudioOutput::open_configured(
+            let opened = match attempt_reconnect_open(
                 preferred_device.as_deref(),
-                output_backend,
-                output_mode,
-                Some(stream_info.sample_rate),
-                Some(stream_info.channels),
-                Some(Arc::clone(&shared_error)),
+                reconnect_resume.is_some(),
+                |device_opt| {
+                    AudioOutput::open_configured(
+                        device_opt,
+                        output_backend,
+                        output_mode,
+                        Some(stream_info.sample_rate),
+                        Some(stream_info.channels),
+                        Some(Arc::clone(&shared_error)),
+                    )
+                },
             ) {
                 Ok(out) => out,
                 Err(err) => {
@@ -2345,6 +2679,17 @@ fn play_decoded_track(
                     if controller.take_track_switch() {
                         drop(decoder);
                         return Ok(TrackWaitOutcome::SwitchTrack);
+                    }
+                    if let Some(resume_pos) = reconnect_resume
+                        && (err.is_transient_device_lost()
+                            || matches!(err, AudioError::NoOutputDevice))
+                    {
+                        drop(decoder);
+                        controller.handle_device_disconnect_at(&err.to_string(), resume_pos);
+                        on_event(PlaybackEvent::StateChanged(PlaybackState::Paused));
+                        return Ok(TrackWaitOutcome::ReconnectRequired {
+                            resume_position: resume_pos,
+                        });
                     }
                     return Err(fail_and_emit(controller, err, on_event));
                 }
@@ -2399,6 +2744,14 @@ fn play_decoded_track(
     let span = controller.current_queue_span();
     let mut stream_info = stream_info;
     stream_info.duration = span.virtual_duration(stream_info.duration);
+
+    let initial_seek = reconnect_resume.unwrap_or(Duration::ZERO);
+    if reconnect_resume.is_some()
+        && initial_seek > Duration::ZERO
+        && decoder.seek_capabilities().is_seekable
+    {
+        let _ = decoder.seek(span.start_offset + initial_seek);
+    }
 
     let track_info = PlaybackTrackInfo {
         file: validated,
@@ -2511,7 +2864,7 @@ fn play_decoded_track(
     );
     let player = output.create_player();
     player.append_boxed(playback_source);
-    match controller.start_playing(player, shutdown) {
+    match controller.start_playing_at(player, shutdown, initial_seek) {
         Ok(true) => {}
         Ok(false) => {
             if controller.take_track_switch() && !should_stop_now(controller, shutdown) {
@@ -2732,6 +3085,7 @@ fn wait_for_playback(
 ) -> Result<TrackWaitOutcome, AudioError> {
     let mut next_preloaded = false;
     let mut queued_gapless: Option<QueuedGaplessTrack> = None;
+    let mut last_device_probe = Instant::now();
 
     loop {
         if let Some(new_done) =
@@ -2797,12 +3151,43 @@ fn wait_for_playback(
                     Some(&next.seek_coordinator),
                 );
             }
+            if err.is_transient_device_lost() {
+                let resume_position = controller.handle_device_disconnect(&err.to_string());
+                drop(output);
+                join_decoder_worker(decoder_handle, &stop_decoder, Some(&seek_coordinator));
+                controller.drain_pending_events(on_event);
+                on_event(PlaybackEvent::StateChanged(PlaybackState::Paused));
+                return Ok(TrackWaitOutcome::ReconnectRequired { resume_position });
+            }
             controller.fail_active(err.to_string());
             drop(output);
             join_decoder_worker(decoder_handle, &stop_decoder, Some(&seek_coordinator));
             controller.drain_pending_events(on_event);
             on_event(PlaybackEvent::StateChanged(PlaybackState::Error));
             return Err(err);
+        }
+
+        if last_device_probe.elapsed() >= Duration::from_millis(250) {
+            last_device_probe = Instant::now();
+            if !output.is_device_still_available() {
+                if let Some(next) = queued_gapless.take() {
+                    join_decoder_worker(
+                        next.decoder_handle,
+                        &next.stop_decoder,
+                        Some(&next.seek_coordinator),
+                    );
+                }
+                let diag = format!(
+                    "audio output device '{}' is no longer available",
+                    output_info.name
+                );
+                let resume_position = controller.handle_device_disconnect(&diag);
+                drop(output);
+                join_decoder_worker(decoder_handle, &stop_decoder, Some(&seek_coordinator));
+                controller.drain_pending_events(on_event);
+                on_event(PlaybackEvent::StateChanged(PlaybackState::Paused));
+                return Ok(TrackWaitOutcome::ReconnectRequired { resume_position });
+            }
         }
 
         if !next_preloaded
@@ -2916,6 +3301,14 @@ fn wait_for_playback(
                         &next.stop_decoder,
                         Some(&next.seek_coordinator),
                     );
+                }
+                if err.is_transient_device_lost() {
+                    let resume_position = controller.handle_device_disconnect(&err.to_string());
+                    drop(output);
+                    join_decoder_worker(decoder_handle, &stop_decoder, Some(&seek_coordinator));
+                    controller.drain_pending_events(on_event);
+                    on_event(PlaybackEvent::StateChanged(PlaybackState::Paused));
+                    return Ok(TrackWaitOutcome::ReconnectRequired { resume_position });
                 }
                 controller.fail_active(err.to_string());
                 drop(output);
@@ -4158,5 +4551,101 @@ mod tests {
         let snap = controller.snapshot();
         assert_eq!(snap.resample_quality, ResampleQuality::High);
         assert!(snap.software_resampling_active);
+    }
+
+    #[test]
+    fn distinguishes_transient_device_lost_from_fatal_errors() {
+        let lost = AudioError::DeviceLost("USB DAC unplugged".into());
+        assert!(lost.is_transient_device_lost());
+        assert!(!lost.is_fatal_initialization_error());
+
+        for fatal in [
+            AudioError::NoOutputDevice,
+            AudioError::FileNotFound {
+                path: PathBuf::from("missing.flac"),
+            },
+            AudioError::UnsupportedFormat {
+                path: PathBuf::from("track.opus"),
+                reason: "unsupported".into(),
+            },
+            AudioError::DecodeError("corrupt frame".into()),
+        ] {
+            assert!(!fatal.is_transient_device_lost());
+            assert!(fatal.is_fatal_initialization_error());
+        }
+    }
+
+    #[test]
+    fn device_disconnect_pauses_preserving_position_and_recovers_on_manual_resume() {
+        let controller = PlaybackController::new();
+        assert!(!controller.auto_reconnect());
+        controller
+            .begin_loading_with_queue(TrackQueue::new(vec![
+                PathBuf::from("track1.flac"),
+                PathBuf::from("track2.flac"),
+            ]))
+            .unwrap();
+        controller.set_state_for_test(PlaybackState::Playing);
+        controller.set_volume_percent(72).unwrap();
+
+        let saved_pos = controller.handle_device_disconnect_at(
+            "USB DAC disconnected for user /Users/alice/audio",
+            Duration::from_secs(42),
+        );
+        assert_eq!(saved_pos, Duration::from_secs(42));
+        assert_eq!(controller.state(), PlaybackState::Paused);
+        assert!(controller.is_device_disconnected());
+        assert_eq!(
+            controller.current_queue_track(),
+            Some(PathBuf::from("track1.flac"))
+        );
+
+        let snap = controller.snapshot();
+        assert!(snap.device_disconnected);
+        assert_eq!(snap.track_index, Some(0));
+        assert_eq!(snap.position, Duration::from_secs(42));
+        assert!(snap.last_error.is_some());
+
+        // Manual resume triggers reconnect instead of advancing track or clearing saved position.
+        controller.resume().unwrap();
+        assert_eq!(controller.state(), PlaybackState::Paused);
+        assert_eq!(
+            controller.take_reconnect_request(),
+            Some(Duration::from_secs(42))
+        );
+        assert_eq!(
+            controller.current_queue_track(),
+            Some(PathBuf::from("track1.flac"))
+        );
+
+        controller.clear_device_disconnected();
+        assert!(!controller.is_device_disconnected());
+        assert_eq!(controller.last_error(), None);
+    }
+
+    #[test]
+    fn attempt_reconnect_open_falls_back_to_default_and_avoids_skip_storm() {
+        // Preferred USB DAC remains absent during reconnect -> falls back cleanly to system default.
+        let mut attempts = Vec::new();
+        let recovered = attempt_reconnect_open(Some("USB DAC"), true, |device_opt| {
+            attempts.push(device_opt.map(str::to_string));
+            match device_opt {
+                Some(name) => Err(AudioError::DeviceLost(format!("{name} unplugged"))),
+                None => Ok("System Default Speakers"),
+            }
+        })
+        .expect("reconnect should fall back cleanly to default device");
+        assert_eq!(recovered, "System Default Speakers");
+        assert_eq!(attempts, vec![Some("USB DAC".to_string()), None]);
+
+        // Initial cold-start failure on missing named device does NOT silently switch device.
+        let mut cold_attempts = Vec::new();
+        let cold_err = attempt_reconnect_open(Some("Missing DAC"), false, |device_opt| {
+            cold_attempts.push(device_opt.map(str::to_string));
+            Err::<&str, _>(AudioError::DeviceLost("Missing DAC unavailable".into()))
+        })
+        .unwrap_err();
+        assert!(cold_err.is_transient_device_lost());
+        assert_eq!(cold_attempts, vec![Some("Missing DAC".to_string())]);
     }
 }

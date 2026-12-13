@@ -315,6 +315,31 @@ pub enum AudioError {
     Io(#[from] std::io::Error),
 }
 
+impl AudioError {
+    /// Returns `true` when this error represents a transient output device disconnection
+    /// (such as a USB DAC or Bluetooth headset unplug) rather than a fatal media/init error.
+    pub fn is_transient_device_lost(&self) -> bool {
+        matches!(self, Self::DeviceLost(_))
+    }
+
+    /// Returns `true` when this error represents a non-recoverable media or setup error.
+    pub fn is_fatal_initialization_error(&self) -> bool {
+        !self.is_transient_device_lost()
+            && matches!(
+                self,
+                Self::FileNotFound { .. }
+                    | Self::NotAFile { .. }
+                    | Self::PermissionDenied { .. }
+                    | Self::EmptyFile { .. }
+                    | Self::UnsupportedFormat { .. }
+                    | Self::UnsupportedConfiguration(_)
+                    | Self::DecodeError(_)
+                    | Self::NoOutputDevice
+                    | Self::InvalidUrl { .. }
+            )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1157,6 +1157,7 @@ pub fn run_tui_with_controller(
     controller.set_output_backend(config.playback.output_backend);
     controller.set_output_mode(config.playback.output_mode);
     controller.set_resample_quality(config.playback.resample_quality);
+    controller.set_auto_reconnect(config.playback.auto_reconnect);
     let _ = controller.set_replay_gain_config(config.playback.replay_gain);
     let _ = controller.set_equalizer_config(config.playback.equalizer);
 

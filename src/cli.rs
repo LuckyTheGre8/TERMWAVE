@@ -1223,6 +1223,7 @@ fn execute_play(
     controller.set_output_backend(app_cfg.playback.output_backend);
     controller.set_output_mode(app_cfg.playback.output_mode);
     controller.set_resample_quality(app_cfg.playback.resample_quality);
+    controller.set_auto_reconnect(app_cfg.playback.auto_reconnect);
     let _ = controller.set_replay_gain_config(app_cfg.playback.replay_gain);
     let _ = controller.set_equalizer_config(app_cfg.playback.equalizer);
     controller.set_visualizer_enabled(app_cfg.playback.visualizer.enabled);

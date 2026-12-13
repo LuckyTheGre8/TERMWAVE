@@ -124,7 +124,10 @@ pub struct NowPlayingInfo {
 impl NowPlayingInfo {
     /// Builds a [`NowPlayingInfo`] view model from a centralized [`PlaybackSnapshot`].
     pub fn from_snapshot(snapshot: &PlaybackSnapshot) -> Self {
-        let (state_label, state_color) = format_state_badge(snapshot.state);
+        let (mut state_label, state_color) = format_state_badge(snapshot.state);
+        if snapshot.device_disconnected && snapshot.state == PlaybackState::Paused {
+            state_label = "Paused (Device Lost)";
+        }
         let elapsed_label = format_duration(snapshot.position);
         let total_label = snapshot
             .duration

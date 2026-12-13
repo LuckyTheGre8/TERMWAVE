@@ -411,6 +411,8 @@ pub struct PlaybackConfig {
     pub output_mode: OutputMode,
     /// Opt-in software polyphase resampler profile (`Off` by default).
     pub resample_quality: ResampleQuality,
+    /// Automatically attempt resume when a disconnected audio device returns (`false` by default).
+    pub auto_reconnect: bool,
     /// ReplayGain normalization preferences (`Off` by default).
     pub replay_gain: ReplayGainConfig,
     /// 10-band equalizer configuration (disabled and flat by default).
@@ -430,6 +432,7 @@ impl Default for PlaybackConfig {
             output_backend: OutputBackend::Auto,
             output_mode: OutputMode::Shared,
             resample_quality: ResampleQuality::Off,
+            auto_reconnect: false,
             replay_gain: ReplayGainConfig::default(),
             equalizer: EqualizerConfig::default(),
             visualizer: VisualizerConfig::default(),
