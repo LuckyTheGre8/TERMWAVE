@@ -1,7 +1,12 @@
-//! FLAC audio decoding powered by Symphonia.
+//! Multi-format audio decoding powered by Symphonia.
 //!
 //! The decoder operates on [`MediaSource`] streams rather than filesystem paths
 //! so local files and future network sources share the same decoding path.
+//!
+//! Note on Opus: Symphonia 0.5 does not ship a built-in pure-Rust Opus decoder,
+//! and C-backed `libopus` bindings violate Termwave's zero-C-toolchain policy on
+//! Windows/Linux; Opus support is therefore deferred pending a mature pure-Rust
+//! decoder with Symphonia `CodecRegistry` parity.
 
 use std::io::{ErrorKind, Seek as _, SeekFrom};
 use std::path::Path;
@@ -629,9 +634,10 @@ impl AudioDecoder {
         }
     }
 
-    /// Verifies that end-of-stream occurred after decoding all expected frames.
+    /// Verifies that end-of-stream occurred cleanly after decoding audio frames.
     fn verify_clean_eof(&self) -> Result<(), AudioError> {
-        if let Some(expected) = self.info.total_frames
+        if self.info.codec == "FLAC"
+            && let Some(expected) = self.info.total_frames
             && expected > 0
             && self.decoded_frames < expected
         {
@@ -642,9 +648,10 @@ impl AudioDecoder {
         }
 
         if self.decoded_frames == 0 {
-            return Err(AudioError::DecodeError(
-                "FLAC stream ended with no decodable audio frames".to_string(),
-            ));
+            return Err(AudioError::DecodeError(format!(
+                "{} stream ended with no decodable audio frames",
+                self.info.codec
+            )));
         }
 
         Ok(())
@@ -1278,5 +1285,34 @@ mod tests {
             assert!(landed <= Duration::from_millis(220));
             while decoder.decode_next().unwrap().is_some() {}
         }
+    }
+
+    #[test]
+    fn decodes_seeks_and_extracts_vorbis_comments_from_ogg_fixture() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("sine_44100_stereo.ogg");
+        let mut decoder = AudioDecoder::open(&path).expect("OGG Vorbis fixture should open");
+
+        let info = decoder.stream_info().clone();
+        assert_eq!(info.codec, "Vorbis");
+        assert_eq!(info.sample_rate, 44_100);
+        assert_eq!(info.channels, 2);
+        assert_eq!(info.bits_per_sample, None);
+        assert!(info.seekable);
+
+        let meta =
+            crate::metadata::extract_metadata(&path).expect("Vorbis comments should extract");
+        assert_eq!(meta.title.as_deref(), Some("Vorbis Sine"));
+        assert_eq!(meta.artist.as_deref(), Some("Termwave"));
+        assert_eq!(meta.album.as_deref(), Some("Ogg Fixtures"));
+
+        let first = decoder.decode_next().unwrap().expect("first Vorbis packet");
+        assert!(!first.is_empty());
+
+        let landed = decoder.seek(Duration::from_millis(150)).unwrap();
+        assert!(landed <= Duration::from_millis(260));
+        while decoder.decode_next().unwrap().is_some() {}
     }
 }

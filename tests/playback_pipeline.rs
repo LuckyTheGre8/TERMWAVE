@@ -2275,3 +2275,29 @@ fn plays_mp3_file_with_honest_lossy_telemetry_and_no_bit_depth() {
         Err(other) => panic!("unexpected MP3 playback error: {other}"),
     }
 }
+
+#[test]
+fn plays_ogg_vorbis_file_with_tags_and_telemetry() {
+    let ogg_path = fixture_path("sine_44100_stereo.ogg");
+    let controller = PlaybackController::new();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut loaded_info = None;
+
+    match play_local_flac_with_controller(&ogg_path, controller, shutdown, |event| {
+        if let PlaybackEvent::TrackLoaded(info) = event {
+            loaded_info = Some(info);
+        }
+    }) {
+        Ok(summary) => {
+            assert_eq!(summary.final_state, PlaybackState::Ended);
+            let info = loaded_info.expect("TrackLoaded should fire for OGG Vorbis");
+            assert_eq!(info.file.format, termwave::audio::AudioFormat::OggVorbis);
+            assert_eq!(info.stream.codec, "Vorbis");
+            assert_eq!(info.stream.bits_per_sample, None);
+            assert_eq!(info.stream.sample_rate, 44_100);
+            assert_eq!(info.metadata.title.as_deref(), Some("Vorbis Sine"));
+        }
+        Err(AudioError::NoOutputDevice) => {}
+        Err(other) => panic!("unexpected OGG playback error: {other}"),
+    }
+}
