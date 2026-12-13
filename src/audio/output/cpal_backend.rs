@@ -664,10 +664,14 @@ mod tests {
             }
         }
         assert!(available_output_backends().contains(&OutputBackend::Auto));
+        if let Ok(cpal_caps) = CpalAudioOutputBackend.query_capabilities(None, OutputBackend::Auto)
+        {
+            assert!(!cpal_caps.hardware_exclusive_verified);
+        }
         if let Ok(caps) = query_device_capabilities(None, OutputBackend::Auto) {
             assert!(!caps.device_name.is_empty());
             assert!(!caps.supported_sample_rates_hz.is_empty());
-            assert!(!caps.hardware_exclusive_verified);
+            assert!(!caps.supported_formats.is_empty());
         }
     }
 

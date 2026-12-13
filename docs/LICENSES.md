@@ -4,7 +4,7 @@ Termwave (`termwave 1.0.0`) is dual-licensed under **MIT OR Apache-2.0** ([LICEN
 
 ## Audit Scope
 
-All **317 external crates** resolved in `Cargo.lock` were inspected using `cargo metadata --format-version=1 --locked` prior to the `v1.0.0` release:
+All **327 external crates** resolved in `Cargo.lock` were inspected using `cargo metadata --format-version=1 --locked`:
 
 - **Missing license declarations:** `0`
 - **GPL / AGPL-only / proprietary crates:** `0`
@@ -13,12 +13,12 @@ All **317 external crates** resolved in `Cargo.lock` were inspected using `cargo
 
 | SPDX Expression Category | Package Count | Representative Crates |
 |---|---|---|
-| `MIT OR Apache-2.0` (dual, incl. `0BSD`/`CC0-1.0`/`MIT-0` duals) | 200 | `anyhow`, `clap`, `ratatui`, `reqwest`, `rodio`, `serde`, `thiserror`, `tokio`, `toml`, `tracing`, `walkdir` |
-| `MIT` / `Apache-2.0` / `Unlicense` / `CDLA-Permissive-2.0` | 65 | `crossterm`, `rusqlite`, `ctrlc`, `lofty` |
+| `MIT OR Apache-2.0` (dual, incl. `0BSD`/`CC0-1.0`/`MIT-0` duals) | 198 | `anyhow`, `clap`, `ratatui`, `reqwest`, `rodio`, `serde`, `thiserror`, `tokio`, `toml`, `tracing`, `walkdir` |
+| `MIT` / `Apache-2.0` / `Unlicense` / `CDLA-Permissive-2.0` | 67 | `crossterm`, `rusqlite`, `ctrlc`, `lofty`, `wasapi` (Windows) |
 | `Unicode-3.0` / dual | 19 | `icu_*` Unicode / IDNA tables |
-| Permissive `ISC` / `BSD-*` / `BSL-1.0` (incl. crypto & TLS) | 15 | `rustls`, `rustls-webpki`, `aws-lc-rs`, `ring`, `hyper-rustls`, `untrusted` |
+| Permissive `ISC` / `BSD-*` / `BSL-1.0` / LLVM-exception duals | 17 | `rustls`, `rustls-webpki`, `aws-lc-rs`, `ring`, `hyper-rustls`, `untrusted` |
 | `Zlib` / dual | 12 | `flate2` / compression helpers |
-| `MPL-2.0` (file-level weak copyleft) | 5 | `symphonia`, `symphonia-bundle-flac`, `symphonia-core`, `symphonia-metadata`, `symphonia-utils-xiph` |
+| `MPL-2.0` (file-level weak copyleft) | 13 | `symphonia`, `symphonia-bundle-flac`, `symphonia-bundle-mp3`, `symphonia-codec-aac`, `symphonia-codec-alac`, `symphonia-codec-pcm`, `symphonia-codec-vorbis`, `symphonia-format-isomp4`, `symphonia-format-ogg`, `symphonia-format-riff`, `symphonia-core`, `symphonia-metadata`, `symphonia-utils-xiph` |
 | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` | 1 | `r-efi` (used under permissive `MIT` / `Apache-2.0`) |
 
 ## Compliance Notes

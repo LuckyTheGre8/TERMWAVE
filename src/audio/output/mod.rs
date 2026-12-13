@@ -5,6 +5,8 @@
 //! `OutputPlayerSink`) so higher-level playback and UI code remain OS-agnostic.
 
 mod cpal_backend;
+#[cfg(windows)]
+mod wasapi_exclusive;
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -262,6 +264,44 @@ pub(crate) trait AudioOutputBackend: Send + Sync {
     ) -> Result<Box<dyn AudioOutputStream>, AudioError>;
 }
 
+/// Wrapper stream preserving shared CPAL playback while recording why an exclusive
+/// backend attempt fell back to [`OutputMode::Shared`].
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct FallbackOutputStream {
+    inner: Box<dyn AudioOutputStream>,
+    info: OutputDeviceInfo,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl FallbackOutputStream {
+    pub(crate) fn new(inner: Box<dyn AudioOutputStream>, fallback_reason: String) -> Self {
+        let mut info = inner.device_info().clone();
+        info.mode = OutputMode::Shared;
+        info.bit_perfect_verified = false;
+        info.fallback_reason = Some(fallback_reason);
+        Self { inner, info }
+    }
+}
+
+impl AudioOutputStream for FallbackOutputStream {
+    fn create_player(&self) -> OutputPlayer {
+        self.inner.create_player()
+    }
+
+    fn device_info(&self) -> &OutputDeviceInfo {
+        &self.info
+    }
+
+    fn is_device_still_available(&self) -> bool {
+        self.inner.is_device_still_available()
+    }
+
+    #[cfg(test)]
+    fn mixer(&self) -> Option<&rodio::mixer::Mixer> {
+        self.inner.mixer()
+    }
+}
+
 /// Handle to an initialized system audio output stream.
 pub struct AudioOutput {
     stream: Box<dyn AudioOutputStream>,
@@ -322,6 +362,9 @@ impl AudioOutput {
         target_channels: Option<u16>,
         error_sink: Option<Arc<Mutex<Option<AudioError>>>>,
     ) -> Result<Self, AudioError> {
+        #[cfg(windows)]
+        let host_backend = wasapi_exclusive::WasapiExclusiveBackend::new(CpalAudioOutputBackend);
+        #[cfg(not(windows))]
         let host_backend = CpalAudioOutputBackend;
         Self::open_with_backend(
             &host_backend,
@@ -376,7 +419,15 @@ pub fn query_device_capabilities(
     preferred_device: Option<&str>,
     backend: OutputBackend,
 ) -> Result<OutputCapabilities, AudioError> {
-    CpalAudioOutputBackend.query_capabilities(preferred_device, backend)
+    #[cfg(windows)]
+    {
+        wasapi_exclusive::WasapiExclusiveBackend::new(CpalAudioOutputBackend)
+            .query_capabilities(preferred_device, backend)
+    }
+    #[cfg(not(windows))]
+    {
+        CpalAudioOutputBackend.query_capabilities(preferred_device, backend)
+    }
 }
 
 /// Enumerates available system audio output devices, marking the default device.
