@@ -236,6 +236,8 @@ pub struct AudioDecoder {
     info: AudioStreamInfo,
     stream_metadata: TrackMetadata,
     sample_buf: Option<SampleBuffer<f32>>,
+    initial_buf: Option<SampleBuffer<f32>>,
+    has_buffered_initial: bool,
     decoded_frames: u64,
     pending_skip_frames: u64,
     finished: bool,
@@ -305,26 +307,65 @@ impl AudioDecoder {
             );
         })?;
         let track_id = track.id;
-        let mut info = extract_stream_info(&track.codec_params).inspect_err(|err| {
-            tracing::error!(
-                error = %crate::logging::redact_sensitive_text(&err.to_string()),
-                "unsupported FLAC stream parameters"
-            );
-        })?;
-        info.seekable = is_seekable;
-
-        let decoder = symphonia::default::get_codecs()
-            .make(&track.codec_params, &DecoderOptions::default())
+        let track_params = track.codec_params.clone();
+        let mut decoder = symphonia::default::get_codecs()
+            .make(&track_params, &DecoderOptions::default())
             .map_err(|err| {
                 let mapped = map_decode_error(err);
                 tracing::error!(
-                    sample_rate = info.sample_rate,
-                    channels = info.channels,
                     error = %crate::logging::redact_sensitive_text(&mapped.to_string()),
-                    "failed to instantiate FLAC codec decoder"
+                    "failed to instantiate audio codec decoder"
                 );
                 mapped
             })?;
+
+        let mut merged_params = decoder.codec_params().clone();
+        if merged_params.n_frames.is_none() {
+            merged_params.n_frames = track_params.n_frames;
+        }
+        if merged_params.sample_rate.is_none() {
+            merged_params.sample_rate = track_params.sample_rate;
+        }
+        if merged_params.bits_per_sample.is_none() {
+            merged_params.bits_per_sample = track_params.bits_per_sample;
+        }
+        if merged_params.channels.is_none() {
+            merged_params.channels = track_params.channels;
+        }
+
+        let mut initial_sample_buf: Option<SampleBuffer<f32>> = None;
+        let mut initial_decoded_frames: u64 = 0;
+
+        if merged_params.channels.is_none() && merged_params.codec != CODEC_TYPE_FLAC {
+            while let Ok(packet) = format.next_packet() {
+                if packet.track_id() != track_id {
+                    continue;
+                }
+                if let Ok(decoded) = decoder.decode(&packet) {
+                    let spec = *decoded.spec();
+                    let frames = decoded.frames() as u64;
+                    if frames > 0 {
+                        merged_params.channels = Some(spec.channels);
+                        if merged_params.sample_rate.is_none() {
+                            merged_params.sample_rate = Some(spec.rate);
+                        }
+                        let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+                        buf.copy_interleaved_ref(decoded);
+                        initial_sample_buf = Some(buf);
+                        initial_decoded_frames = frames;
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut info = extract_stream_info(&merged_params).inspect_err(|err| {
+            tracing::error!(
+                error = %crate::logging::redact_sensitive_text(&err.to_string()),
+                "unsupported stream parameters"
+            );
+        })?;
+        info.seekable = is_seekable;
 
         let mut stream_metadata = TrackMetadata {
             duration: info.duration,
@@ -346,8 +387,10 @@ impl AudioDecoder {
             extension_hint: extension_hint.map(str::to_owned),
             info,
             stream_metadata,
+            has_buffered_initial: initial_sample_buf.is_some(),
+            initial_buf: initial_sample_buf,
             sample_buf: None,
-            decoded_frames: 0,
+            decoded_frames: initial_decoded_frames,
             pending_skip_frames: 0,
             finished: false,
         })
@@ -441,6 +484,8 @@ impl AudioDecoder {
             ));
         }
 
+        self.has_buffered_initial = false;
+
         let clamped = match self.info.duration {
             Some(dur) if position > dur => dur,
             _ => position,
@@ -511,6 +556,13 @@ impl AudioDecoder {
     pub fn decode_next(&mut self) -> Result<Option<&[f32]>, AudioError> {
         if self.finished {
             return Ok(None);
+        }
+
+        if self.has_buffered_initial {
+            self.has_buffered_initial = false;
+            if let Some(buf) = self.initial_buf.as_ref() {
+                return Ok(Some(buf.samples()));
+            }
         }
 
         loop {
@@ -733,7 +785,13 @@ pub(crate) fn extract_stream_info(params: &CodecParameters) -> Result<AudioStrea
     let bits_per_sample = if is_lossy {
         None
     } else {
-        let bps = params.bits_per_sample.or(inferred_bps);
+        let bps = params.bits_per_sample.or(inferred_bps).or_else(|| {
+            if params.codec == CODEC_TYPE_ALAC {
+                params.extra_data.as_deref().and_then(parse_alac_bit_depth)
+            } else {
+                None
+            }
+        });
         let max_bits = if codec_name == "PCM" { 64 } else { 32 };
         if let Some(bits) = bps
             && !(4..=max_bits).contains(&bits)
@@ -759,6 +817,17 @@ pub(crate) fn extract_stream_info(params: &CodecParameters) -> Result<AudioStrea
         duration,
         seekable: false,
     })
+}
+
+fn parse_alac_bit_depth(extra: &[u8]) -> Option<u32> {
+    let bps = if extra.len() >= 28 && extra[0..4] == [0, 0, 0, 0] {
+        extra[9]
+    } else if extra.len() >= 24 {
+        extra[5]
+    } else {
+        return None;
+    };
+    matches!(bps, 8 | 16 | 20 | 24 | 32).then_some(u32::from(bps))
 }
 
 fn frames_to_duration(frames: u64, sample_rate: u32) -> Duration {
@@ -1309,6 +1378,35 @@ mod tests {
         assert_eq!(meta.album.as_deref(), Some("Ogg Fixtures"));
 
         let first = decoder.decode_next().unwrap().expect("first Vorbis packet");
+        assert!(!first.is_empty());
+
+        let landed = decoder.seek(Duration::from_millis(150)).unwrap();
+        assert!(landed <= Duration::from_millis(260));
+        while decoder.decode_next().unwrap().is_some() {}
+    }
+
+    #[test]
+    fn decodes_seeks_and_extracts_tags_from_alac_m4a_fixture() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("sine_16bit_44100_stereo_alac.m4a");
+        let mut decoder = AudioDecoder::open(&path).expect("ALAC M4A fixture should open");
+
+        let info = decoder.stream_info().clone();
+        assert_eq!(info.codec, "ALAC");
+        assert_eq!(info.sample_rate, 44_100);
+        assert_eq!(info.channels, 2);
+        assert_eq!(info.bits_per_sample, Some(16));
+        assert!(info.seekable);
+        assert!(info.duration.is_some());
+
+        let meta = crate::metadata::extract_metadata(&path).expect("MP4 tags should extract");
+        assert_eq!(meta.title.as_deref(), Some("ALAC Sine"));
+        assert_eq!(meta.artist.as_deref(), Some("Termwave"));
+        assert_eq!(meta.album.as_deref(), Some("Lossless M4A"));
+
+        let first = decoder.decode_next().unwrap().expect("first ALAC packet");
         assert!(!first.is_empty());
 
         let landed = decoder.seek(Duration::from_millis(150)).unwrap();

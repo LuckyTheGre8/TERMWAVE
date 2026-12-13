@@ -2301,3 +2301,28 @@ fn plays_ogg_vorbis_file_with_tags_and_telemetry() {
         Err(other) => panic!("unexpected OGG playback error: {other}"),
     }
 }
+
+#[test]
+fn plays_alac_lossless_m4a_with_exact_bit_depth_and_telemetry() {
+    let alac_path = fixture_path("sine_16bit_44100_stereo_alac.m4a");
+    let controller = PlaybackController::new();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut loaded_info = None;
+
+    match play_local_flac_with_controller(&alac_path, controller, shutdown, |event| {
+        if let PlaybackEvent::TrackLoaded(info) = event {
+            loaded_info = Some(info);
+        }
+    }) {
+        Ok(summary) => {
+            assert_eq!(summary.final_state, PlaybackState::Ended);
+            let info = loaded_info.expect("TrackLoaded should fire for ALAC");
+            assert_eq!(info.stream.codec, "ALAC");
+            assert_eq!(info.stream.bits_per_sample, Some(16));
+            assert_eq!(info.stream.sample_rate, 44_100);
+            assert_eq!(info.metadata.title.as_deref(), Some("ALAC Sine"));
+        }
+        Err(AudioError::NoOutputDevice) => {}
+        Err(other) => panic!("unexpected ALAC playback error: {other}"),
+    }
+}
