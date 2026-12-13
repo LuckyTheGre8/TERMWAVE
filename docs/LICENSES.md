@@ -4,7 +4,7 @@ Termwave (`termwave 1.0.0`) is dual-licensed under **MIT OR Apache-2.0** ([LICEN
 
 ## Audit Scope
 
-All **340 external crates** resolved in `Cargo.lock` were inspected using `cargo metadata --format-version=1 --locked`:
+All **382 external crates** resolved in `Cargo.lock` were inspected using `cargo metadata --format-version=1 --locked`:
 
 - **Missing license declarations:** `0`
 - **GPL / AGPL-only / proprietary crates:** `0`
@@ -13,10 +13,10 @@ All **340 external crates** resolved in `Cargo.lock` were inspected using `cargo
 
 | SPDX Expression Category | Package Count | Representative Crates |
 |---|---|---|
-| `MIT OR Apache-2.0` (dual, incl. `0BSD`/`CC0-1.0`/`MIT-0` duals) | 208 | `anyhow`, `clap`, `ratatui`, `reqwest`, `rodio`, `rubato`, `serde`, `thiserror`, `tokio`, `toml`, `tracing`, `walkdir` |
-| `MIT` / `Apache-2.0` / `Unlicense` / `CDLA-Permissive-2.0` | 69 | `crossterm`, `rusqlite`, `ctrlc`, `lofty`, `wasapi` (Windows) |
+| `MIT OR Apache-2.0` (dual, incl. `0BSD`/`CC0-1.0`/`MIT-0` duals) | 238 | `anyhow`, `clap`, `ratatui`, `reqwest`, `rodio`, `rubato`, `serde`, `thiserror`, `tokio`, `toml`, `tracing`, `walkdir`, `zbus` (Linux) |
+| `MIT` / `Apache-2.0` / `Unlicense` / `CDLA-Permissive-2.0` | 79 | `crossterm`, `rusqlite`, `ctrlc`, `lofty`, `wasapi` (Windows) |
 | `Unicode-3.0` / dual | 19 | `icu_*` Unicode / IDNA tables |
-| Permissive `ISC` / `BSD-*` / `BSL-1.0` / LLVM-exception duals | 17 | `rustls`, `rustls-webpki`, `aws-lc-rs`, `ring`, `hyper-rustls`, `untrusted` |
+| Permissive `ISC` / `BSD-*` / `BSL-1.0` / LLVM-exception duals | 19 | `rustls`, `rustls-webpki`, `aws-lc-rs`, `ring`, `hyper-rustls`, `untrusted` |
 | `Zlib` / dual | 13 | `flate2`, `realfft` / compression & DSP helpers |
 | `MPL-2.0` (file-level weak copyleft) | 13 | `symphonia`, `symphonia-bundle-flac`, `symphonia-bundle-mp3`, `symphonia-codec-aac`, `symphonia-codec-alac`, `symphonia-codec-pcm`, `symphonia-codec-vorbis`, `symphonia-format-isomp4`, `symphonia-format-ogg`, `symphonia-format-riff`, `symphonia-core`, `symphonia-metadata`, `symphonia-utils-xiph` |
 | `MIT OR Apache-2.0 OR LGPL-2.1-or-later` | 1 | `r-efi` (used under permissive `MIT` / `Apache-2.0`) |

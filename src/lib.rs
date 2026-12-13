@@ -12,6 +12,7 @@ pub mod config;
 pub mod error;
 pub mod library;
 pub mod logging;
+pub mod media_controls;
 pub mod metadata;
 pub mod tui;
 
@@ -52,6 +53,7 @@ pub use logging::{
     generate_diagnostic_report, init_logging, recent_diagnostic_logs, redact_sensitive_text,
     sanitize_path_for_log, sanitize_url_for_log,
 };
+pub use media_controls::{MediaControlCommand, MediaControlsHandle};
 pub use metadata::{
     ArtworkDimensions, ArtworkExtractOptions, ArtworkFormat, ArtworkRole, ArtworkSummary,
     EmbeddedArtwork, MetadataError, ReplayGainMetadata, TerminalArtwork, TerminalArtworkLayout,
