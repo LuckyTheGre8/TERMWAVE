@@ -1413,4 +1413,37 @@ mod tests {
         assert!(landed <= Duration::from_millis(260));
         while decoder.decode_next().unwrap().is_some() {}
     }
+
+    #[test]
+    fn decodes_seeks_and_extracts_tags_from_aac_m4a_fixture() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("sine_44100_stereo_aac.m4a");
+        let mut decoder = AudioDecoder::open(&path).expect("AAC M4A fixture should open");
+
+        let info = decoder.stream_info().clone();
+        assert_eq!(info.codec, "AAC");
+        assert_eq!(info.sample_rate, 44_100);
+        assert_eq!(info.channels, 2);
+        assert_eq!(info.bits_per_sample, None);
+        assert_eq!(info.bit_depth_label(), "Unavailable");
+        assert!(info.seekable);
+        assert!(info.duration.is_some());
+
+        let file_size = std::fs::metadata(&path).unwrap().len();
+        assert!(estimate_bitrate_kbps(file_size, info.duration).is_some());
+
+        let meta = crate::metadata::extract_metadata(&path).expect("AAC MP4 tags should extract");
+        assert_eq!(meta.title.as_deref(), Some("AAC-LC Sine"));
+        assert_eq!(meta.artist.as_deref(), Some("Termwave"));
+        assert_eq!(meta.album.as_deref(), Some("Lossy M4A"));
+
+        let first = decoder.decode_next().unwrap().expect("first AAC packet");
+        assert!(!first.is_empty());
+
+        let landed = decoder.seek(Duration::from_millis(150)).unwrap();
+        assert!(landed <= Duration::from_millis(260));
+        while decoder.decode_next().unwrap().is_some() {}
+    }
 }

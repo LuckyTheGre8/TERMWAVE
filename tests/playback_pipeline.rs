@@ -2326,3 +2326,29 @@ fn plays_alac_lossless_m4a_with_exact_bit_depth_and_telemetry() {
         Err(other) => panic!("unexpected ALAC playback error: {other}"),
     }
 }
+
+#[test]
+fn plays_aac_lc_m4a_with_lossy_telemetry_and_no_bit_depth() {
+    let aac_path = fixture_path("sine_44100_stereo_aac.m4a");
+    let controller = PlaybackController::new();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut loaded_info = None;
+
+    match play_local_flac_with_controller(&aac_path, controller, shutdown, |event| {
+        if let PlaybackEvent::TrackLoaded(info) = event {
+            loaded_info = Some(info);
+        }
+    }) {
+        Ok(summary) => {
+            assert_eq!(summary.final_state, PlaybackState::Ended);
+            let info = loaded_info.expect("TrackLoaded should fire for AAC");
+            assert_eq!(info.file.format, termwave::audio::AudioFormat::Aac);
+            assert_eq!(info.stream.codec, "AAC");
+            assert_eq!(info.stream.bits_per_sample, None);
+            assert_eq!(info.stream.sample_rate, 44_100);
+            assert_eq!(info.metadata.title.as_deref(), Some("AAC-LC Sine"));
+        }
+        Err(AudioError::NoOutputDevice) => {}
+        Err(other) => panic!("unexpected AAC playback error: {other}"),
+    }
+}
