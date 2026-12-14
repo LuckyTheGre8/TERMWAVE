@@ -47,6 +47,13 @@ pub enum M3uWarning {
         /// Configured line cap.
         max_lines: usize,
     },
+    /// A relative playlist entry attempted to escape the base directory or contained invalid path syntax.
+    PathTraversal {
+        /// 1-based line number.
+        line: usize,
+        /// Raw entry path from the playlist.
+        target: String,
+    },
 }
 
 /// Result of parsing an `.m3u` or `.m3u8` playlist.
@@ -129,8 +136,24 @@ pub fn parse_m3u_str_with_options(
             continue;
         }
 
-        let resolved = resolve_m3u_entry_path(base_dir, line);
         let (duration_secs, title, artist) = pending_extinf.take().unwrap_or((None, None, None));
+        let resolved = match resolve_m3u_entry_path(base_dir, line) {
+            Ok(path) => path,
+            Err(M3uPathRejection::NullByte) => {
+                parsed.warnings.push(M3uWarning::MalformedDirective {
+                    line: line_num,
+                    content: line.to_string(),
+                });
+                continue;
+            }
+            Err(M3uPathRejection::Traversal) => {
+                parsed.warnings.push(M3uWarning::PathTraversal {
+                    line: line_num,
+                    target: line.to_string(),
+                });
+                continue;
+            }
+        };
 
         if verify_files_exist && !resolved.is_file() {
             parsed.warnings.push(M3uWarning::MissingTarget {
@@ -252,7 +275,15 @@ fn parse_extinf_directive(rest: &str) -> Option<(Option<u64>, Option<String>, Op
     }
 }
 
-fn resolve_m3u_entry_path(base_dir: &Path, raw: &str) -> PathBuf {
+enum M3uPathRejection {
+    NullByte,
+    Traversal,
+}
+
+fn resolve_m3u_entry_path(base_dir: &Path, raw: &str) -> Result<PathBuf, M3uPathRejection> {
+    if raw.contains('\0') {
+        return Err(M3uPathRejection::NullByte);
+    }
     // Normalize Windows backslashes on POSIX hosts while keeping Windows drive prefixes intact.
     let normalized_str = if std::path::MAIN_SEPARATOR == '/' {
         raw.replace('\\', "/")
@@ -263,23 +294,39 @@ fn resolve_m3u_entry_path(base_dir: &Path, raw: &str) -> PathBuf {
     let joined = if candidate.is_absolute() {
         candidate
     } else {
+        let candidate_norm = normalize_lexical_path(&candidate);
+        if candidate.has_root()
+            || candidate_norm
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(M3uPathRejection::Traversal);
+        }
         base_dir.join(candidate)
     };
-    normalize_lexical_path(&joined)
+    Ok(normalize_lexical_path(&joined))
 }
 
 fn normalize_lexical_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
+    let mut stack: Vec<Component<'_>> = Vec::new();
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(component.as_os_str());
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
                 }
-            }
-            other => out.push(other.as_os_str()),
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                Some(Component::ParentDir | Component::CurDir) | None => {
+                    stack.push(component);
+                }
+            },
+            other => stack.push(other),
         }
+    }
+    let mut out = PathBuf::new();
+    for component in stack {
+        out.push(component.as_os_str());
     }
     out
 }
@@ -385,5 +432,55 @@ mod tests {
         assert_eq!(reparsed.entries[0].title.as_deref(), Some("Blue in Green"));
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn rejects_relative_path_traversal_and_nul_bytes_safely() {
+        let base = Path::new("/music/playlists");
+        let content = "#EXTM3U\n\
+                       #EXTINF:120,Escape Unix\n\
+                       ../../etc/passwd\n\
+                       #EXTINF:130,Escape Nested\n\
+                       sub\\..\\..\\outside.flac\n\
+                       #EXTINF:140,Nul Byte\n\
+                       bad\0track.flac\n\
+                       #EXTINF:150,Allowed In-Tree Normalization\n\
+                       albums/../albums/safe.flac\n";
+
+        let parsed = parse_m3u_str(content, base);
+        assert_eq!(parsed.entries.len(), 1);
+        assert_eq!(
+            parsed.entries[0].path,
+            normalize_lexical_path(&base.join("albums").join("safe.flac"))
+        );
+        assert!(parsed.warnings.iter().any(|w| matches!(
+            w,
+            M3uWarning::PathTraversal { target, .. } if target == "../../etc/passwd"
+        )));
+        assert!(parsed.warnings.iter().any(|w| matches!(
+            w,
+            M3uWarning::PathTraversal { target, .. } if target.contains("outside.flac")
+        )));
+        assert!(parsed.warnings.iter().any(|w| matches!(
+            w,
+            M3uWarning::MalformedDirective { content, .. } if content.contains('\0')
+        )));
+    }
+
+    #[test]
+    fn caps_pathological_m3u_line_count_without_unbounded_allocation() {
+        let mut content = String::from("#EXTM3U\n");
+        for i in 0..(MAX_M3U_LINES + 250) {
+            content.push_str(&format!("track_{i}.flac\n"));
+        }
+
+        let parsed = parse_m3u_str(&content, Path::new("/music"));
+        assert!(parsed.entries.len() < MAX_M3U_LINES);
+        assert!(parsed.warnings.iter().any(|w| matches!(
+            w,
+            M3uWarning::TruncatedByLimit {
+                max_lines
+            } if *max_lines == MAX_M3U_LINES
+        )));
     }
 }

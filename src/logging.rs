@@ -775,4 +775,32 @@ mod tests {
         assert!(!formatted.contains("secret"));
         assert!(formatted.contains("[REDACTED]@nas.local"));
     }
+
+    #[test]
+    fn redacts_bearer_headers_query_tokens_and_nested_errors_in_logs() {
+        let err_chain = "http stream failed for https://media_user:TopSecret99@cdn.example.net:8443/album/01.flac?token=abc123&sig=deadbeef; headers: Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig, api_key=key_live_987654, Authorization: Basic dXNlcjpwYXNz";
+        let redacted = redact_sensitive_text(err_chain);
+
+        for secret in [
+            "media_user",
+            "TopSecret99",
+            "abc123",
+            "deadbeef",
+            "eyJhbGciOiJIUzI1NiJ9",
+            "key_live_987654",
+            "dXNlcjpwYXNz",
+        ] {
+            assert!(
+                !redacted.contains(secret),
+                "secret '{secret}' leaked into redacted output: {redacted}"
+            );
+        }
+
+        assert!(
+            redacted.contains("https://[REDACTED]@cdn.example.net:8443/album/01.flac?[REDACTED]")
+        );
+        assert!(redacted.contains("Authorization: Bearer [REDACTED]"));
+        assert!(redacted.contains("api_key=[REDACTED]"));
+        assert!(redacted.contains("Authorization: Basic [REDACTED]"));
+    }
 }

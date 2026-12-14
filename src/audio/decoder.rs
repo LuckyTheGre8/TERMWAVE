@@ -1446,4 +1446,30 @@ mod tests {
         assert!(landed <= Duration::from_millis(260));
         while decoder.decode_next().unwrap().is_some() {}
     }
+
+    #[test]
+    fn rejects_truncated_and_malformed_multi_codec_headers_without_panicking() {
+        let cases: &[(&str, &[u8])] = &[
+            ("wav", b"RIFF\x24\x00\x00\x00WAVEfmt "),
+            ("wav", b"RIFF\xff\xff\xff\x7fWAVEdata\x10\x00\x00\x00"),
+            ("aiff", b"FORM\x00\x00\x00\x20AIFFCOMM\x00"),
+            ("mp3", b"ID3\x04\x00\x00\x00\x00\x00\x10\xff\xfb\x90\x00"),
+            ("ogg", b"OggS\x00\x02\x00\x00\x00\x00\x00\x00"),
+            (
+                "m4a",
+                b"\x00\x00\x00\x14ftypM4A \x00\x00\x00\x00M4A \x00\x00\x00\x00moov",
+            ),
+            ("m4a", b"\x00\x00\x00\x08ftyp\x00\x00\x00\x00mdat\xff"),
+        ];
+
+        for (ext, bytes) in cases {
+            let result =
+                AudioDecoder::from_source(Box::new(Cursor::new(bytes.to_vec())), Some(ext));
+            assert!(
+                result.is_err(),
+                "expected malformed {ext} payload ({} bytes) to fail cleanly",
+                bytes.len()
+            );
+        }
+    }
 }

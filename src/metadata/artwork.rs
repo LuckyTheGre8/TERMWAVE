@@ -792,6 +792,13 @@ pub(crate) fn check_flac_picture_block_sizes<R: Read + Seek>(
                 max_bytes,
             });
         }
+        if block_type == 4 && block_len > max_bytes.saturating_mul(2) {
+            reader.seek(SeekFrom::Start(start_pos))?;
+            return Err(MetadataError::ArtworkTooLarge {
+                size_bytes: block_len,
+                max_bytes,
+            });
+        }
 
         if reader.seek(SeekFrom::Current(block_len as i64)).is_err() {
             break;
@@ -1300,5 +1307,46 @@ mod tests {
                 max_bytes: 1024
             }
         ));
+
+        // 4. FLAC METADATA_BLOCK_PICTURE (Vorbis comment block type 4) oversized payload.
+        let mut flac_vc = Vec::from(&b"fLaC"[..]);
+        let oversized_vc_len: u32 = 4096;
+        let len_bytes = oversized_vc_len.to_be_bytes();
+        flac_vc.push(0x84); // is_last=1, block_type=4 (VORBIS_COMMENT)
+        flac_vc.extend_from_slice(&len_bytes[1..4]);
+        let mut flac_vc_cursor = Cursor::new(flac_vc);
+        assert!(matches!(
+            extract_artwork_from_reader(
+                &mut flac_vc_cursor,
+                ArtworkExtractOptions { max_bytes: cap }
+            ),
+            Err(MetadataError::ArtworkTooLarge {
+                size_bytes: 4096,
+                max_bytes: 1024
+            })
+        ));
+
+        // 5. End-to-end extract_artwork_from_reader rejection for ID3v2 APIC and MP4 covr.
+        id3_cursor.set_position(0);
+        assert!(matches!(
+            extract_artwork_from_reader(&mut id3_cursor, ArtworkExtractOptions { max_bytes: cap }),
+            Err(MetadataError::ArtworkTooLarge { .. })
+        ));
+        mp4_cursor.set_position(0);
+        assert!(matches!(
+            extract_artwork_from_reader(&mut mp4_cursor, ArtworkExtractOptions { max_bytes: cap }),
+            Err(MetadataError::ArtworkTooLarge { .. })
+        ));
+
+        // 6. Truncated garbage headers fail safely without panicking.
+        for truncated in [
+            b"ID3\x04\x00\x00\x00".as_slice(),
+            b"\x00\x00\x00\x08ftyp".as_slice(),
+            b"OggS\x00".as_slice(),
+            b"fLaC\x86\x00".as_slice(),
+        ] {
+            let mut cur = Cursor::new(truncated.to_vec());
+            let _ = extract_artwork_from_reader(&mut cur, ArtworkExtractOptions::default());
+        }
     }
 }

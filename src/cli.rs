@@ -1105,6 +1105,12 @@ fn run_playlist_action(args: &PlaylistArgs) -> anyhow::Result<String> {
                     M3uWarning::TruncatedByLimit { max_lines } => {
                         writeln!(out, "Warning: truncated playlist at {max_lines} lines")?;
                     }
+                    M3uWarning::PathTraversal { line, target } => {
+                        writeln!(
+                            out,
+                            "Warning (line {line}): rejected path traversal entry '{target}'"
+                        )?;
+                    }
                 }
             }
         }

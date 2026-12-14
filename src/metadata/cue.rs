@@ -4,7 +4,7 @@
 //! 75 CD frames/sec), `TITLE`, `PERFORMER`, `REM DATE`, and `REM GENRE`.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use super::MetadataError;
@@ -230,7 +230,7 @@ pub fn parse_cue_str_with_options(
                 let raw_target = tokens.get(1).ok_or_else(|| {
                     MetadataError::ReadFailed(format!("line {line_num}: FILE missing target path"))
                 })?;
-                let resolved = resolve_cue_file_path(base_dir, raw_target);
+                let resolved = resolve_cue_file_path(base_dir, raw_target, line_num)?;
                 if verify_files_exist && !resolved.is_file() {
                     return Err(MetadataError::FileNotFound { path: resolved });
                 }
@@ -394,7 +394,16 @@ fn tokenize_cue_line(line: &str, line_num: usize) -> Result<Vec<String>, Metadat
     Ok(tokens)
 }
 
-fn resolve_cue_file_path(base_dir: &Path, raw: &str) -> PathBuf {
+fn resolve_cue_file_path(
+    base_dir: &Path,
+    raw: &str,
+    line_num: usize,
+) -> Result<PathBuf, MetadataError> {
+    if raw.contains('\0') {
+        return Err(MetadataError::ReadFailed(format!(
+            "line {line_num}: FILE target contains invalid NUL byte"
+        )));
+    }
     let normalized = if std::path::MAIN_SEPARATOR == '/' {
         raw.replace('\\', "/")
     } else {
@@ -402,10 +411,44 @@ fn resolve_cue_file_path(base_dir: &Path, raw: &str) -> PathBuf {
     };
     let candidate = PathBuf::from(&normalized);
     if candidate.is_absolute() {
-        candidate
+        Ok(candidate)
     } else {
-        base_dir.join(candidate)
+        let candidate_norm = normalize_cue_lexical_path(&candidate);
+        if candidate.has_root()
+            || candidate_norm
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(MetadataError::ReadFailed(format!(
+                "line {line_num}: FILE target '{raw}' escapes CUE base directory"
+            )));
+        }
+        Ok(normalize_cue_lexical_path(&base_dir.join(candidate)))
     }
+}
+
+fn normalize_cue_lexical_path(path: &Path) -> PathBuf {
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                Some(Component::ParentDir | Component::CurDir) | None => {
+                    stack.push(component);
+                }
+            },
+            other => stack.push(other),
+        }
+    }
+    let mut out = PathBuf::new();
+    for component in stack {
+        out.push(component.as_os_str());
+    }
+    out
 }
 
 #[cfg(test)]
@@ -509,5 +552,45 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn rejects_pathological_cue_inputs_and_relative_file_traversal() {
+        let base = Path::new("/library/album");
+
+        let traversal = "FILE \"../../etc/passwd\" WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n";
+        assert!(matches!(
+            parse_cue_str(traversal, base),
+            Err(MetadataError::ReadFailed(msg)) if msg.contains("escapes CUE base directory")
+        ));
+
+        let nested_traversal =
+            "FILE \"disc1/../../secret.flac\" WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n";
+        assert!(matches!(
+            parse_cue_str(nested_traversal, base),
+            Err(MetadataError::ReadFailed(msg)) if msg.contains("escapes CUE base directory")
+        ));
+
+        let nul_target = "FILE \"evil\0.flac\" WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n";
+        assert!(matches!(
+            parse_cue_str(nul_target, base),
+            Err(MetadataError::ReadFailed(msg)) if msg.contains("NUL")
+        ));
+
+        let track_before_file = "TRACK 01 AUDIO\nINDEX 01 00:00:00\n";
+        assert!(matches!(
+            parse_cue_str(track_before_file, base),
+            Err(MetadataError::ReadFailed(_))
+        ));
+
+        let mut huge_cue =
+            String::from("FILE \"album.flac\" WAVE\nTRACK 01 AUDIO\nINDEX 01 00:00:00\n");
+        for i in 0..=MAX_CUE_LINES {
+            huge_cue.push_str(&format!("REM LINE {i}\n"));
+        }
+        assert!(matches!(
+            parse_cue_str(&huge_cue, base),
+            Err(MetadataError::ReadFailed(msg)) if msg.contains("maximum line limit")
+        ));
     }
 }
