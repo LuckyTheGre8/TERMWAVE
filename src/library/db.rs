@@ -170,6 +170,16 @@ const MIGRATIONS: &[Migration] = &[
             ON tracks(source_file_path);
     ",
     },
+    Migration {
+        version: 7,
+        name: "tune_playlist_and_cue_indexes",
+        sql: "
+        CREATE INDEX IF NOT EXISTS idx_tracks_source_file_span
+            ON tracks(source_file_path, track_start_ms, track_end_ms);
+        CREATE INDEX IF NOT EXISTS idx_playlist_tracks_playlist_track
+            ON playlist_tracks(playlist_id, position, track_id);
+    ",
+    },
 ];
 
 /// Stored artist row.
@@ -384,9 +394,16 @@ impl LibraryDatabase {
 
     fn configure_connection(&self, enable_wal: bool) -> Result<(), LibraryError> {
         self.conn.busy_timeout(Duration::from_secs(5))?;
-        self.conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        self.conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16384;",
+        )?;
         if enable_wal {
-            self.conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+            self.conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = NORMAL;",
+            )?;
         }
         Ok(())
     }
@@ -662,7 +679,7 @@ impl LibraryDatabase {
 
     /// Lists all persisted playlists ordered alphabetically (case-insensitive).
     pub fn list_playlists(&self) -> Result<Vec<PlaylistRecord>, LibraryError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT p.id, p.name, p.created_at, p.updated_at, COUNT(pt.track_id) AS track_count
              FROM playlists p
              LEFT JOIN playlist_tracks pt ON pt.playlist_id = p.id
@@ -679,7 +696,7 @@ impl LibraryDatabase {
         &self,
         playlist_id: i64,
     ) -> Result<Vec<PlaylistTrackRecord>, LibraryError> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare_cached(
             "SELECT t.id, t.source_path, t.title, t.artist, t.album, t.album_artist,
                     t.artist_id, t.album_id, t.genre, t.duration_ms, t.codec,
                     t.sample_rate, t.bit_depth, t.channels, t.file_size,
@@ -700,6 +717,62 @@ impl LibraryDatabase {
                 track,
             })
         })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(LibraryError::from)
+    }
+
+    /// Returns a bounded viewport slice of tracks belonging to `playlist_id` ordered by `position`.
+    pub fn get_playlist_tracks_window(
+        &self,
+        playlist_id: i64,
+        offset: usize,
+        limit: usize,
+    ) -> Result<Vec<PlaylistTrackRecord>, LibraryError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT t.id, t.source_path, t.title, t.artist, t.album, t.album_artist,
+                    t.artist_id, t.album_id, t.genre, t.duration_ms, t.codec,
+                    t.sample_rate, t.bit_depth, t.channels, t.file_size,
+                    t.track_number, t.disc_number, t.date_added, t.last_modified,
+                    t.source_file_path, t.track_start_ms, t.track_end_ms,
+                    pt.position
+             FROM playlist_tracks pt
+             INNER JOIN tracks t ON t.id = pt.track_id
+             WHERE pt.playlist_id = ?1
+             ORDER BY pt.position ASC
+             LIMIT ?2 OFFSET ?3",
+        )?;
+        let rows = stmt.query_map(params![playlist_id, limit as i64, offset as i64], |row| {
+            let track = row_to_track_record(row)?;
+            let position: i64 = row.get(22)?;
+            Ok(PlaylistTrackRecord {
+                playlist_id,
+                position: position.max(0) as usize,
+                track,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(LibraryError::from)
+    }
+
+    /// Lists CUE virtual tracks backed by `source_file_path` in ascending timeline order.
+    pub fn list_cue_tracks_for_source(
+        &self,
+        source_file_path: &str,
+    ) -> Result<Vec<TrackRecord>, LibraryError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, source_path, title, artist, album, album_artist,
+                    artist_id, album_id, genre, duration_ms, codec,
+                    sample_rate, bit_depth, channels, file_size,
+                    track_number, disc_number, date_added, last_modified,
+                    source_file_path, track_start_ms, track_end_ms
+             FROM tracks
+             WHERE source_file_path = ?1
+             ORDER BY track_start_ms ASC, track_end_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![source_file_path], row_to_track_record)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(LibraryError::from)
     }
@@ -1007,11 +1080,11 @@ mod tests {
     #[test]
     fn opens_in_memory_and_runs_idempotent_migrations() {
         let mut db = LibraryDatabase::open_in_memory().expect("open in-memory db");
-        assert_eq!(db.schema_version().unwrap(), 6);
+        assert_eq!(db.schema_version().unwrap(), 7);
 
         // Re-running migrations should be a safe no-op
         db.run_migrations().expect("idempotent migrations");
-        assert_eq!(db.schema_version().unwrap(), 6);
+        assert_eq!(db.schema_version().unwrap(), 7);
     }
 
     #[test]
@@ -1022,7 +1095,7 @@ mod tests {
 
         {
             let db = LibraryDatabase::open(&db_path).expect("create persistent db");
-            assert_eq!(db.schema_version().unwrap(), 6);
+            assert_eq!(db.schema_version().unwrap(), 7);
             let artist = db.upsert_artist("Miles Davis").unwrap();
             let album = db
                 .upsert_album("Kind of Blue", Some(artist.id), Some(1959), Some("cover_1"))
@@ -1316,8 +1389,8 @@ mod tests {
         }
 
         {
-            let db = LibraryDatabase::open(&db_path).expect("upgrade v4 db to v6");
-            assert_eq!(db.schema_version().unwrap(), 6);
+            let db = LibraryDatabase::open(&db_path).expect("upgrade v4 db to v7");
+            assert_eq!(db.schema_version().unwrap(), 7);
             assert_eq!(db.count_tracks().unwrap(), 1);
             let tracks = db.list_tracks().unwrap();
             assert_eq!(tracks[0].title.as_deref(), Some("Legacy Track"));
@@ -1338,5 +1411,106 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn playlist_and_cue_queries_use_covering_indexes_without_temp_btree() {
+        let db = LibraryDatabase::open_in_memory().unwrap();
+        let explain_playlist: Vec<String> = db
+            .conn()
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT t.id, pt.position
+                 FROM playlist_tracks pt
+                 INNER JOIN tracks t ON t.id = pt.track_id
+                 WHERE pt.playlist_id = 1
+                 ORDER BY pt.position ASC
+                 LIMIT 50 OFFSET 0",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let joined_playlist = explain_playlist.join(" | ");
+        assert!(
+            !joined_playlist.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "playlist query should not sort via temp B-tree: {joined_playlist}"
+        );
+
+        let explain_cue: Vec<String> = db
+            .conn()
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT id FROM tracks
+                 WHERE source_file_path = '/music/album.flac'
+                 ORDER BY track_start_ms ASC, track_end_ms ASC",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let joined_cue = explain_cue.join(" | ");
+        assert!(
+            joined_cue.contains("idx_tracks_source_file_span")
+                && !joined_cue.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "CUE span query should use covering index without temp sort: {joined_cue}"
+        );
+
+        let started = std::time::Instant::now();
+        let artist = db.upsert_artist("Bench Artist").unwrap();
+        let album = db
+            .upsert_album("Bench Album", Some(artist.id), Some(2025), None)
+            .unwrap();
+        let pl = db.create_playlist("Large Mix").unwrap();
+        let mut ids = Vec::with_capacity(500);
+        for i in 0..500_u64 {
+            let track = db
+                .upsert_track(&NewTrackRecord {
+                    source_path: format!("/bench/album.flac#cue:{i}"),
+                    title: Some(format!("Track {i:03}")),
+                    artist: Some("Bench Artist".to_string()),
+                    album: Some("Bench Album".to_string()),
+                    album_artist: None,
+                    artist_id: Some(artist.id),
+                    album_id: Some(album.id),
+                    genre: None,
+                    duration_ms: Some(180_000),
+                    codec: "FLAC".to_string(),
+                    sample_rate: Some(96_000),
+                    bit_depth: Some(24),
+                    channels: Some(2),
+                    file_size: 1024,
+                    track_number: Some((i + 1) as u32),
+                    disc_number: Some(1),
+                    last_modified: Some(100),
+                    source_file_path: Some("/bench/album.flac".to_string()),
+                    track_start_ms: Some(i * 1000),
+                    track_end_ms: Some((i + 1) * 1000),
+                })
+                .unwrap();
+            ids.push(track.id);
+        }
+        for (pos, tid) in ids.iter().enumerate() {
+            db.conn()
+                .execute(
+                    "INSERT INTO playlist_tracks (playlist_id, track_id, position) VALUES (?1, ?2, ?3)",
+                    params![pl.id, tid, pos as i64],
+                )
+                .unwrap();
+        }
+        let query_started = std::time::Instant::now();
+        let window = db.get_playlist_tracks_window(pl.id, 200, 50).unwrap();
+        let cue_rows = db.list_cue_tracks_for_source("/bench/album.flac").unwrap();
+        let query_elapsed = query_started.elapsed();
+        assert_eq!(window.len(), 50);
+        assert_eq!(window[0].position, 200);
+        assert_eq!(cue_rows.len(), 500);
+        eprintln!(
+            "[PERF] sqlite_setup_500_cue={:?} sqlite_window50_and_cue500={:?}",
+            started.elapsed(),
+            query_elapsed
+        );
     }
 }

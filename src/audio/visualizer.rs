@@ -193,8 +193,8 @@ struct Complex32 {
 
 impl Complex32 {
     #[inline]
-    fn norm(self) -> f32 {
-        self.re.hypot(self.im)
+    fn norm_sqr(self) -> f32 {
+        self.re * self.re + self.im * self.im
     }
 }
 
@@ -342,13 +342,14 @@ impl SpectrumAnalyzer {
         let scale_norm = (fft_size as f32) * 0.25;
 
         for (band_out, &(bin_lo, bin_hi)) in bands.iter_mut().zip(cached_bin_bounds.iter()) {
-            let mut peak = 0.0_f32;
+            let mut peak_sqr = 0.0_f32;
             for &c in &fft_buf[bin_lo..=bin_hi] {
-                let mag = c.norm() / scale_norm;
-                if mag > peak {
-                    peak = mag;
+                let mag_sqr = c.norm_sqr();
+                if mag_sqr > peak_sqr {
+                    peak_sqr = mag_sqr;
                 }
             }
+            let peak = peak_sqr.sqrt() / scale_norm;
 
             // Convert magnitude to perceptual dB scale (-60 dB..0 dB -> 0.0..1.0)
             let db = if peak > 1e-6 {
