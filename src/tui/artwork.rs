@@ -40,10 +40,14 @@ impl fmt::Display for TerminalImageProtocol {
 
 /// Detects the active terminal's image protocol support from environment variables.
 pub fn detect_terminal_image_protocol() -> TerminalImageProtocol {
+    let term_program = std::env::var("TERM_PROGRAM").ok();
+    let term = std::env::var("TERM").ok();
+    let has_kitty_or_ghostty = std::env::var_os("KITTY_WINDOW_ID").is_some()
+        || std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some();
     detect_protocol_from_env(
-        std::env::var("TERM_PROGRAM").ok().as_deref(),
-        std::env::var("TERM").ok().as_deref(),
-        std::env::var_os("KITTY_WINDOW_ID").is_some(),
+        term_program.as_deref(),
+        term.as_deref(),
+        has_kitty_or_ghostty,
     )
 }
 
@@ -56,7 +60,20 @@ pub fn detect_protocol_from_env(
     let term_lower = term.unwrap_or_default().to_ascii_lowercase();
     let prog_lower = term_program.unwrap_or_default().to_ascii_lowercase();
 
-    if has_kitty_window_id || term_lower.contains("kitty") || prog_lower.contains("ghostty") {
+    // Terminal multiplexers require explicit passthrough; safely degrade to placeholder unless inside native Kitty.
+    if term_lower.starts_with("tmux") || term_lower.starts_with("screen") {
+        return if has_kitty_window_id && prog_lower.contains("kitty") {
+            TerminalImageProtocol::Kitty
+        } else {
+            TerminalImageProtocol::TextPlaceholder
+        };
+    }
+
+    if has_kitty_window_id
+        || term_lower.contains("kitty")
+        || term_lower.contains("ghostty")
+        || prog_lower.contains("ghostty")
+    {
         return TerminalImageProtocol::Kitty;
     }
     if prog_lower.contains("iterm")
@@ -357,6 +374,15 @@ mod tests {
         assert_eq!(
             detect_protocol_from_env(Some("mintty"), Some("xterm-256color"), false),
             TerminalImageProtocol::ITerm2
+        );
+        // Ghostty via TERM=xterm-ghostty selects Kitty graphics; tmux degrades cleanly.
+        assert_eq!(
+            detect_protocol_from_env(None, Some("xterm-ghostty"), false),
+            TerminalImageProtocol::Kitty
+        );
+        assert_eq!(
+            detect_protocol_from_env(Some("ghostty"), Some("tmux-256color"), false),
+            TerminalImageProtocol::TextPlaceholder
         );
     }
 }

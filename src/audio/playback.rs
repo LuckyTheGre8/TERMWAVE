@@ -4648,4 +4648,59 @@ mod tests {
         assert!(cold_err.is_transient_device_lost());
         assert_eq!(cold_attempts, vec![Some("Missing DAC".to_string())]);
     }
+
+    #[test]
+    fn offline_local_playback_and_controller_stay_isolated_when_network_services_fail() {
+        // Confirm unreachable HTTP, WebDAV, SMB, and D-Bus targets fail fast cleanly without panicking.
+        assert!(HttpStreamSource::open("http://127.0.0.1:9/offline.flac").is_err());
+        assert!(NetworkFileSource::open("dav://127.0.0.1:9/offline.flac").is_err());
+        assert!(NetworkFileSource::open("\\\\127.0.0.1\\nonexistent\\offline.flac").is_err());
+        assert!(
+            !crate::media_controls::mpris::should_attempt_dbus_session_from_env(
+                None,
+                Some(Path::new("/nonexistent/termwave_offline_runtime"))
+            )
+        );
+
+        // Local file decoding + controller lifecycle still execute 100% offline.
+        let temp_dir = std::env::temp_dir().join("termwave_phase98_offline_isolation");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let wav_path = temp_dir.join("offline_tone.wav");
+
+        // Write a tiny valid 16-bit 44.1 kHz stereo WAV locally (44-byte header + 441 frames).
+        let frames = 441_u32;
+        let data_bytes = frames * 4;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&2_u16.to_le_bytes()); // 2 ch
+        wav.extend_from_slice(&44_100_u32.to_le_bytes());
+        wav.extend_from_slice(&(44_100_u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..(frames * 2) {
+            let s = ((i % 100) as i16).saturating_mul(100);
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(&wav_path, &wav).unwrap();
+
+        let source = LocalFileSource::open(&wav_path).expect("local WAV should open offline");
+        let mut decoder = FlacDecoder::from_audio_source(Box::new(source))
+            .expect("local WAV should decode offline");
+        assert_eq!(decoder.stream_info().sample_rate, 44_100);
+        assert_eq!(decoder.stream_info().channels, 2);
+        let decoded = decoder
+            .decode_next()
+            .unwrap()
+            .expect("should yield PCM samples");
+        assert!(!decoded.is_empty());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
 }

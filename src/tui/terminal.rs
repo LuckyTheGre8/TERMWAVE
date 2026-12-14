@@ -1,6 +1,6 @@
 //! Terminal initialization, raw-mode management, and restoration guards.
 
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 use std::sync::Once;
 
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture};
@@ -19,18 +19,26 @@ static PANIC_HOOK_ONCE: Once = Once::new();
 pub fn restore_terminal_state() -> io::Result<()> {
     let mut first_err: Option<io::Error> = None;
 
-    if let Err(err) = disable_raw_mode() {
+    // Issue mouse-capture & alternate-screen VT resets while ConPTY console flags are still active,
+    // flushing stdout before restoring cooked mode cleanly.
+    let mut stdout = io::stdout();
+    if let Err(err) = execute!(stdout, DisableMouseCapture) {
         first_err = Some(err);
     }
 
-    let mut stdout = io::stdout();
-    if let Err(err) = execute!(stdout, DisableMouseCapture)
+    if let Err(err) = execute!(stdout, LeaveAlternateScreen)
         && first_err.is_none()
     {
         first_err = Some(err);
     }
 
-    if let Err(err) = execute!(stdout, LeaveAlternateScreen)
+    if let Err(err) = stdout.flush()
+        && first_err.is_none()
+    {
+        first_err = Some(err);
+    }
+
+    if let Err(err) = disable_raw_mode()
         && first_err.is_none()
     {
         first_err = Some(err);

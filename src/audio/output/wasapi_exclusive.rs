@@ -37,7 +37,18 @@ const HRESULT_AUDCLNT_E_UNSUPPORTED_FORMAT: i32 = 0x8889_0008_u32 as i32;
 const HRESULT_AUDCLNT_E_DEVICE_IN_USE: i32 = 0x8889_000A_u32 as i32;
 const HRESULT_AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED: i32 = 0x8889_000E_u32 as i32;
 const HRESULT_AUDCLNT_E_ENDPOINT_CREATE_FAILED: i32 = 0x8889_000F_u32 as i32;
+const HRESULT_AUDCLNT_E_SERVICE_NOT_RUNNING: i32 = 0x8889_0010_u32 as i32;
 const HRESULT_AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED: i32 = 0x8889_0019_u32 as i32;
+const HRESULT_AUDCLNT_E_RESOURCES_INVALIDATED: i32 = 0x8889_0026_u32 as i32;
+
+/// Returns standard Windows `KSAUDIO_SPEAKER_*` channel masks for surround layouts.
+pub(crate) const fn surround_channel_mask(channels: u16) -> Option<u32> {
+    match channels {
+        6 => Some(0x003F), // KSAUDIO_SPEAKER_5POINT1 (FL|FR|FC|LFE|BL|BR)
+        8 => Some(0x063F), // KSAUDIO_SPEAKER_7POINT1_SURROUND (FL|FR|FC|LFE|BL|BR|SL|SR)
+        _ => None,
+    }
+}
 
 /// Native PCM sample formats negotiated with Windows WASAPI endpoints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,7 +115,7 @@ impl WasapiSampleEncoding {
             sample_type,
             sample_rate_hz as usize,
             channels as usize,
-            None,
+            surround_channel_mask(channels),
         )
     }
 
@@ -220,6 +231,12 @@ pub(crate) fn describe_wasapi_hresult(code: i32) -> Option<&'static str> {
         HRESULT_AUDCLNT_E_DEVICE_INVALIDATED => {
             Some("audio device disconnected or invalidated (AUDCLNT_E_DEVICE_INVALIDATED)")
         }
+        HRESULT_AUDCLNT_E_SERVICE_NOT_RUNNING => Some(
+            "Windows Audio service stopped or restarted during sleep/wake (AUDCLNT_E_SERVICE_NOT_RUNNING)",
+        ),
+        HRESULT_AUDCLNT_E_RESOURCES_INVALIDATED => Some(
+            "audio hardware resources invalidated across power transition (AUDCLNT_E_RESOURCES_INVALIDATED)",
+        ),
         _ => None,
     }
 }
@@ -248,7 +265,13 @@ fn is_buffer_alignment_error(err: &WasapiError) -> bool {
 fn is_device_invalidated_error(err: &WasapiError) -> bool {
     matches!(
         err,
-        WasapiError::Windows(werr) if werr.code().0 == HRESULT_AUDCLNT_E_DEVICE_INVALIDATED
+        WasapiError::Windows(werr)
+            if matches!(
+                werr.code().0,
+                HRESULT_AUDCLNT_E_DEVICE_INVALIDATED
+                    | HRESULT_AUDCLNT_E_SERVICE_NOT_RUNNING
+                    | HRESULT_AUDCLNT_E_RESOURCES_INVALIDATED
+            )
     )
 }
 
@@ -1062,6 +1085,14 @@ mod tests {
                 HRESULT_AUDCLNT_E_DEVICE_INVALIDATED,
                 "AUDCLNT_E_DEVICE_INVALIDATED",
             ),
+            (
+                HRESULT_AUDCLNT_E_SERVICE_NOT_RUNNING,
+                "AUDCLNT_E_SERVICE_NOT_RUNNING",
+            ),
+            (
+                HRESULT_AUDCLNT_E_RESOURCES_INVALIDATED,
+                "AUDCLNT_E_RESOURCES_INVALIDATED",
+            ),
         ];
 
         for (code, needle) in cases {
@@ -1125,6 +1156,39 @@ mod tests {
                 .as_deref()
                 .is_some_and(|r| r.contains("AUDCLNT_E_DEVICE_IN_USE"))
         );
+    }
+
+    #[test]
+    fn preserves_surround_51_and_71_channel_layouts_without_downmixing() {
+        let neg_51 = negotiate_wasapi_exclusive_format(Some(48_000), Some(6), |wf| {
+            if wf.get_nchannels() == 6
+                && wf.get_samplespersec() == 48_000
+                && wf.get_validbitspersample() == 24
+            {
+                Ok(wf.clone())
+            } else {
+                Err("only 5.1 accepted".to_string())
+            }
+        })
+        .expect("5.1 surround layout should be preserved");
+        assert_eq!(neg_51.channels, 6);
+        assert_eq!(neg_51.wave_format.get_blockalign(), 24);
+
+        let neg_71 = negotiate_wasapi_exclusive_format(Some(96_000), Some(8), |wf| {
+            if wf.get_nchannels() == 8
+                && wf.get_samplespersec() == 96_000
+                && wf.get_bitspersample() == 32
+                && wf.get_validbitspersample() == 32
+            {
+                Ok(wf.clone())
+            } else {
+                Err("only 7.1 32-bit accepted".to_string())
+            }
+        })
+        .expect("7.1 surround layout should be preserved");
+        assert_eq!(neg_71.channels, 8);
+        assert_eq!(neg_71.encoding, WasapiSampleEncoding::Pcm32);
+        assert_eq!(neg_71.wave_format.get_blockalign(), 32);
     }
 
     struct DummyPassthroughBackend(OutputDeviceInfo);
