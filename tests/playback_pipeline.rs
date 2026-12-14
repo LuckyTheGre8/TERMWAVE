@@ -2494,3 +2494,232 @@ fn plays_mixed_codec_playlist_with_gapless_and_switch_transitions() {
         Err(other) => panic!("unexpected mixed-codec playlist playback error: {other}"),
     }
 }
+
+#[test]
+fn plays_m3u_and_sqlite_playlist_tracks_end_to_end() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "termwave_phase100_m3u_sqlite_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    let track1 = temp_dir.join("01_flac.flac");
+    let track2 = temp_dir.join("02_ogg.ogg");
+    fs::copy(fixture_path("sine_16bit_44100_stereo.flac"), &track1).unwrap();
+    fs::copy(fixture_path("sine_44100_stereo.ogg"), &track2).unwrap();
+
+    let m3u_path = temp_dir.join("session.m3u8");
+    let entries = vec![
+        termwave::library::M3uEntry {
+            path: track1.clone(),
+            duration_secs: Some(1),
+            title: Some("First FLAC".into()),
+            artist: Some("Termwave".into()),
+        },
+        termwave::library::M3uEntry {
+            path: track2.clone(),
+            duration_secs: Some(1),
+            title: Some("Second OGG".into()),
+            artist: Some("Termwave".into()),
+        },
+    ];
+    termwave::library::write_m3u8_file(&m3u_path, &entries, true).unwrap();
+    let parsed = termwave::library::parse_m3u_file(&m3u_path).unwrap();
+    assert!(parsed.warnings.is_empty());
+    assert_eq!(parsed.entries.len(), 2);
+
+    let mut db = termwave::LibraryDatabase::open_in_memory().unwrap();
+    let mut track_ids = Vec::new();
+    for entry in &parsed.entries {
+        let inserted = db
+            .upsert_track(&termwave::NewTrackRecord {
+                source_path: entry.path.to_string_lossy().into_owned(),
+                title: entry.title.clone(),
+                artist: entry.artist.clone(),
+                codec: "FLAC".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        track_ids.push(inserted.id);
+    }
+    let pl = db.create_playlist("M3U Loaded").unwrap();
+    db.replace_playlist_tracks(pl.id, &track_ids).unwrap();
+    let queue_load = db.load_playlist_tracks_for_queue(pl.id).unwrap();
+    assert!(queue_load.missing_paths.is_empty());
+    assert_eq!(queue_load.paths.len(), 2);
+
+    let controller = PlaybackController::new();
+    let mut loaded_count = 0usize;
+    match play_local_playlist_with_controller(
+        &queue_load.paths,
+        controller,
+        Arc::new(AtomicBool::new(false)),
+        |ev| {
+            if matches!(ev, PlaybackEvent::TrackLoaded(_)) {
+                loaded_count += 1;
+            }
+        },
+    ) {
+        Ok(summary) => {
+            assert_eq!(summary.final_state, PlaybackState::Ended);
+            assert_eq!(loaded_count, 2);
+        }
+        Err(AudioError::NoOutputDevice) => {}
+        Err(other) => panic!("unexpected M3U/SQLite playlist playback error: {other}"),
+    }
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn plays_cue_sheet_album_tracks_and_supports_span_seeking_end_to_end() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "termwave_phase100_cue_playback_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&temp_dir);
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    let audio_path = temp_dir.join("album_side_a.flac");
+    fs::copy(fixture_path("sine_24bit_96000_mono.flac"), &audio_path).unwrap();
+
+    let cue_path = temp_dir.join("album.cue");
+    fs::write(
+        &cue_path,
+        "PERFORMER \"Termwave Ensemble\"\n\
+         TITLE \"High Res Suite\"\n\
+         FILE \"album_side_a.flac\" WAVE\n\
+           TRACK 01 AUDIO\n\
+             TITLE \"Movement I\"\n\
+             INDEX 01 00:00:00\n\
+           TRACK 02 AUDIO\n\
+             TITLE \"Movement II\"\n\
+             INDEX 01 00:00:10\n",
+    )
+    .unwrap();
+
+    let sheet = termwave::metadata::parse_cue_file(&cue_path).unwrap();
+    assert_eq!(sheet.tracks.len(), 2);
+    let spanned_items: Vec<(PathBuf, termwave::audio::PlaybackSpan)> = sheet
+        .tracks
+        .iter()
+        .map(|track| {
+            (
+                track.file_path.clone(),
+                termwave::audio::PlaybackSpan {
+                    start_offset: track.start_offset,
+                    end_offset: track.end_offset,
+                },
+            )
+        })
+        .collect();
+    assert_eq!(spanned_items[0].1.start_offset, Duration::ZERO);
+    assert!(spanned_items[0].1.end_offset.is_some());
+    assert!(spanned_items[1].1.start_offset > Duration::ZERO);
+
+    let controller = PlaybackController::new();
+    let ctrl_seeker = controller.clone();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut loaded_tracks = 0usize;
+
+    match termwave::audio::play_spanned_playlist_with_controller(
+        &spanned_items,
+        controller,
+        shutdown,
+        |event| {
+            if let PlaybackEvent::TrackLoaded(_) = event {
+                loaded_tracks += 1;
+                if loaded_tracks == 1 {
+                    let _ = ctrl_seeker.seek(Duration::from_millis(20));
+                }
+            }
+        },
+    ) {
+        Ok(summary) => {
+            assert_eq!(summary.final_state, PlaybackState::Ended);
+            assert_eq!(loaded_tracks, 2);
+        }
+        Err(AudioError::NoOutputDevice) => {}
+        Err(other) => panic!("unexpected CUE spanned playback error: {other}"),
+    }
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn engages_high_quality_software_resampler_on_mixed_sample_rates() {
+    use termwave::audio::{AudioDecoder, AudioResampler, ResampleQuality};
+
+    assert!(!termwave::should_engage_software_resampler(
+        ResampleQuality::High,
+        44_100,
+        44_100,
+    ));
+    assert!(termwave::should_engage_software_resampler(
+        ResampleQuality::High,
+        96_000,
+        44_100,
+    ));
+
+    let mut decoder =
+        AudioDecoder::open(fixture_path("sine_24bit_96000_mono.flac")).expect("open 96kHz FLAC");
+    let mut pcm = Vec::new();
+    while let Some(chunk) = decoder.decode_next().unwrap() {
+        pcm.extend_from_slice(chunk);
+    }
+    assert!(!pcm.is_empty());
+
+    let mut resampler = AudioResampler::new(ResampleQuality::High, 96_000, 44_100, 1)
+        .expect("construct high-quality 96kHz -> 44.1kHz resampler")
+        .expect("different rates should instantiate software resampler");
+    let mut out_buf = Vec::new();
+    for &sample in &pcm {
+        if resampler.push_interleaved_sample(sample) {
+            let converted = resampler.process_staged_chunk().expect("resample block");
+            out_buf.extend_from_slice(converted);
+        }
+    }
+    out_buf.extend_from_slice(resampler.flush_partial().expect("flush resampler"));
+
+    assert!(!out_buf.is_empty());
+    assert!(out_buf.iter().all(|s| s.is_finite() && s.abs() <= 1.1));
+    // Verify frame rate downconversion ratio ~ 44_100 / 96_000 within filter pad tolerance.
+    let expected_min = (pcm.len() as f64 * (44_100.0 / 96_000.0) * 0.65) as usize;
+    assert!(
+        out_buf.len() >= expected_min,
+        "resampled sample count {} below expected minimum {}",
+        out_buf.len(),
+        expected_min
+    );
+
+    let ctrl = PlaybackController::new();
+    ctrl.set_resample_quality(ResampleQuality::Audiophile);
+    assert_eq!(ctrl.resample_quality(), ResampleQuality::Audiophile);
+    assert_eq!(
+        ctrl.snapshot().resample_quality,
+        ResampleQuality::Audiophile
+    );
+}
+
+#[test]
+fn hotplug_and_missing_device_errors_remain_graceful_and_non_fatal() {
+    let lost = AudioError::DeviceLost("USB DAC unplugged during playback".into());
+    assert!(lost.is_transient_device_lost());
+    assert!(!lost.is_fatal_initialization_error());
+
+    let controller = PlaybackController::new();
+    controller.set_auto_reconnect(true);
+    assert!(controller.auto_reconnect());
+    assert!(!controller.is_device_disconnected());
+    controller.set_output_device_preference(Some("__termwave_nonexistent_device__".into()));
+
+    // Playing on a bogus preferred output device fails cleanly without panicking.
+    let res = play_local_flac_with_controller(
+        fixture_path("sine_16bit_44100_stereo.flac"),
+        controller,
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    );
+    assert!(res.is_err());
+}
