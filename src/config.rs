@@ -19,7 +19,7 @@ use crate::audio::{
 use crate::logging::LoggingConfig;
 
 /// Current configuration schema version written by this release of Termwave.
-pub const CURRENT_CONFIG_VERSION: u32 = 2;
+pub const CURRENT_CONFIG_VERSION: u32 = 3;
 
 /// Returns the current schema version for serde default initialization.
 const fn default_config_version() -> u32 {
@@ -489,6 +489,9 @@ impl PlaybackConfig {
 pub struct LibraryConfig {
     /// Directories included in the user's local music library.
     pub paths: Vec<PathBuf>,
+    /// Optional directory used for importing/exporting `.m3u`/`.m3u8` playlists.
+    #[serde(default)]
+    pub playlist_dir: Option<PathBuf>,
     /// Whether to scan configured library directories automatically on startup.
     pub scan_on_startup: bool,
     /// Whether directory scans verify `"fLaC"` magic headers on each track.
@@ -504,6 +507,13 @@ impl LibraryConfig {
                     "library.paths entries cannot be empty or whitespace-only".to_string(),
                 ));
             }
+        }
+        if let Some(dir) = &self.playlist_dir
+            && (dir.as_os_str().is_empty() || dir.to_string_lossy().trim().is_empty())
+        {
+            return Err(ConfigError::Invalid(
+                "library.playlist_dir cannot be empty or whitespace-only".to_string(),
+            ));
         }
         Ok(())
     }
@@ -898,13 +908,33 @@ pub fn migrate_toml_value(
             }
         }
 
-        // Migrate deprecated [library].directories -> [library].paths
-        if let Some(toml::Value::Table(lib_tbl)) = table.get_mut("library")
-            && let Some(dirs) = lib_tbl.remove("directories")
-            && !lib_tbl.contains_key("paths")
+        // Migrate deprecated [keybindings].rescan -> [keybindings].rescan_library
+        if let Some(toml::Value::Table(kb_tbl)) = table.get_mut("keybindings")
+            && let Some(rescan_key) = kb_tbl.remove("rescan")
+            && !kb_tbl.contains_key("rescan_library")
         {
-            lib_tbl.insert("paths".to_string(), dirs);
-            notes.push("migrated library.directories to library.paths".to_string());
+            kb_tbl.insert("rescan_library".to_string(), rescan_key);
+            notes.push("migrated keybindings.rescan to keybindings.rescan_library".to_string());
+        }
+
+        // Migrate deprecated [library].directories -> [library].paths and legacy playlist dir aliases
+        if let Some(toml::Value::Table(lib_tbl)) = table.get_mut("library") {
+            if let Some(dirs) = lib_tbl.remove("directories")
+                && !lib_tbl.contains_key("paths")
+            {
+                lib_tbl.insert("paths".to_string(), dirs);
+                notes.push("migrated library.directories to library.paths".to_string());
+            }
+            for legacy_key in ["playlist_directory", "playlists_dir"] {
+                if let Some(pdir) = lib_tbl.remove(legacy_key)
+                    && !lib_tbl.contains_key("playlist_dir")
+                {
+                    lib_tbl.insert("playlist_dir".to_string(), pdir);
+                    notes.push(format!(
+                        "migrated library.{legacy_key} to library.playlist_dir"
+                    ));
+                }
+            }
         }
 
         if source_version == 0 {
@@ -1165,6 +1195,89 @@ scan_on_startup = true
         let (reloaded, second_report) = AppConfig::load_or_default_with_report(&path, true, true);
         assert_eq!(reloaded, migrated);
         assert_eq!(second_report.status, ConfigLoadStatus::Loaded);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn migrates_v1_and_v2_configs_deterministically_to_v3_with_backups() {
+        let temp_dir = std::env::temp_dir().join("termwave_phase96_v3_migration");
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        // v1 config using legacy [keybindings].rescan & [library].playlists_dir
+        let v1_path = temp_dir.join("v1.toml");
+        let v1_toml = r#"
+config_version = 1
+
+[keybindings]
+rescan = "g"
+
+[library]
+paths = ["/srv/music"]
+playlists_dir = "/srv/playlists"
+"#;
+        fs::write(&v1_path, v1_toml).unwrap();
+        let (v1_cfg, v1_report) = AppConfig::load_or_default_with_report(&v1_path, true, true);
+        assert_eq!(v1_cfg.config_version, 3);
+        assert_eq!(v1_cfg.keybindings.rescan_library, "g");
+        assert_eq!(
+            v1_cfg.library.playlist_dir,
+            Some(PathBuf::from("/srv/playlists"))
+        );
+        assert!(v1_cfg.tui.mouse_enabled);
+        assert_eq!(v1_cfg.playback.resample_quality, ResampleQuality::Off);
+        assert!(v1_cfg.playback.media_controls);
+        assert!(temp_dir.join("v1.toml.v1.bak").exists());
+        assert!(matches!(
+            v1_report.status,
+            ConfigLoadStatus::Migrated {
+                from_version: 1,
+                ..
+            }
+        ));
+
+        // v2 config missing v3 fields upgrades cleanly to v3 while keeping custom values
+        let v2_path = temp_dir.join("v2.toml");
+        let v2_toml = r#"
+config_version = 2
+
+[tui]
+mouse_enabled = false
+
+[playback]
+default_volume_percent = 90
+output_mode = "exclusive"
+
+[library]
+paths = ["/media/lossless"]
+playlist_dir = "/media/playlists"
+"#;
+        fs::write(&v2_path, v2_toml).unwrap();
+        let (v2_cfg, v2_report) = AppConfig::load_or_default_with_report(&v2_path, true, true);
+        assert_eq!(v2_cfg.config_version, 3);
+        assert!(!v2_cfg.tui.mouse_enabled);
+        assert_eq!(v2_cfg.playback.default_volume_percent, 90);
+        assert_eq!(v2_cfg.playback.output_mode, OutputMode::Exclusive);
+        assert_eq!(v2_cfg.playback.resample_quality, ResampleQuality::Off);
+        assert!(v2_cfg.playback.media_controls);
+        assert_eq!(
+            v2_cfg.library.playlist_dir,
+            Some(PathBuf::from("/media/playlists"))
+        );
+        assert!(temp_dir.join("v2.toml.v2.bak").exists());
+        assert!(matches!(
+            v2_report.status,
+            ConfigLoadStatus::Migrated {
+                from_version: 2,
+                ..
+            }
+        ));
+
+        // Rejects empty/whitespace library.playlist_dir during validation
+        let mut invalid = AppConfig::default();
+        invalid.library.playlist_dir = Some(PathBuf::from("   "));
+        assert!(matches!(invalid.validate(), Err(ConfigError::Invalid(_))));
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
