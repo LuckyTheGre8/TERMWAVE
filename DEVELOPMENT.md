@@ -1,8 +1,8 @@
 # Termwave Development Log & Feature Inventory
 
 **Last Updated:** 2026-12-15  
-**Current Roadmap Position:** Phase 101 / 103 (Stage 12: Integration, Documentation, CI/CD & `v2.0.0` Release — In Progress)  
-**Latest Release Baseline:** `v1.0.0` + Stages 8–11 (`v1.1`–`v1.4`) complete; preparing `v2.0.0`
+**Current Roadmap Position:** Phase 103 / 103 (Stage 12: Integration, Docs, CI/CD & `v2.0.0` Release — Complete)  
+**Latest Release Baseline:** Tagged `v2.0.0` (`Milestone 12`)
 
 ---
 
@@ -22,7 +22,7 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 - **Milestone 9 — Playlists & CUE Sheet Support** (Stage 9, Phases 70–77): Complete
 - **Milestone 10 — Multi-Codec Audio Engine** (Stage 10, Phases 78–86): Complete
 - **Milestone 11 — Hardware Exclusive Audio, Resampling & OS Media Controls** (Stage 11, Phases 87–95): Complete
-- **Milestone 12 — Integration, Docs, CI/CD & `v2.0.0` Release** (Stage 12, Phases 96–103): In Progress (Phases 96–100 complete)
+- **Milestone 12 — Integration, Docs, CI/CD & `v2.0.0` Release** (Stage 12, Phases 96–103): Complete
 
 ### Verification Baseline
 - `cargo fmt --all -- --check`: Passing
@@ -172,7 +172,7 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 | **92** | Device hotplug & auto-reconnect | `ee90c1d` | Added `DeviceLost` pause-in-place state preservation and bounded reconnect fallback recovery. |
 | **93–94** | Linux MPRIS2 & Windows SMTC | `d623ca3`, `8063b4e` | Added session D-Bus MPRIS2 (`zbus`) and Windows SMTC (`windows`) media controls isolated from audio threads. |
 
-### Stage 12 — Integration, Docs, CI/CD & Release (Milestone 12, In Progress)
+### Stage 12 — Integration, Docs, CI/CD & Release (Milestone 12)
 
 | Phase | Title | Commit | Key Deliverables & Features |
 |---|---|---|---|
@@ -181,6 +181,9 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 | **98** | Exclusive, hotplug & terminal fixes | `49e9825` | Added WASAPI 5.1/7.1 channel masks, sleep/wake `DeviceLost` HRESULTs, ConPTY mouse cleanup, Ghostty/`tmux` artwork guards. |
 | **99** | Parser & decoder security hardening | `5d3bac7` | Fixed consecutive `..` lexical path normalization bug, hardened M3U/CUE traversal/NUL guards, expanded malformed codec/artwork/redaction tests. |
 | **100** | v1.1–v1.4 integration tests | `b8ebc9d` | Added `tests/cli_pipeline.rs` (`info`/`scan`/`playlist`/`config`/`diagnostics`) and expanded `tests/playback_pipeline.rs` (`NoOutputDevice`-safe). |
+| **101** | Documentation & guide overhaul | `41db2be` | Updated `README.md`, `CONTRIBUTING.md`, `DEVELOPMENT.md`, `docs/ARCHITECTURE.md`, `docs/EXCLUSIVE_OUTPUT.md`, `docs/CONFIGURATION.md`, `docs/PLATFORM_DEPENDENCIES.md`. |
+| **102** | CI/CD & ARM64 release workflows | `ff6bd4e` | Added `aarch64-unknown-linux-gnu` build/release packaging, automated SPDX metadata check, and `cargo package --locked` gate. |
+| **103** | `v2.0.0` release preparation | `chore: prepare v2.0.0 release` (`v2.0.0`) | Bumped `Cargo.toml`/`Cargo.lock` to `2.0.0`, updated `docs/LICENSES.md` (382 crates), `SECURITY.md`, and `CHANGELOG.md`, verified release archive + SHA-256, and tagged `v2.0.0`. |
 
 ---
 
@@ -238,8 +241,7 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 
 ## 5. Remaining Roadmap Status
 
-- **Stages 1–11 (Phases 01–95)**: Complete (`Milestones 1–11`).
-- **Stage 12 (Phases 96–103 — Integration, Docs, CI/CD & `v2.0.0`)**: Phases 96–100 complete; Phases 101–103 in progress.
+- **Stages 1–12 (Phases 01–103)**: Complete (**Milestone 12 — Termwave `v2.0.0`**).
 
 ---
 
