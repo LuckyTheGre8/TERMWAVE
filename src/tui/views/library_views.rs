@@ -2,7 +2,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, ListItem, Paragraph};
 
@@ -28,6 +28,7 @@ pub(crate) fn render_library(
             block,
             "No tracks indexed in library yet.",
             "Scan a music directory into the library database to browse tracks.",
+            &state.theme,
         );
         return;
     }
@@ -42,15 +43,23 @@ pub(crate) fn render_library(
             let album = track.album.as_deref().unwrap_or("Unknown Album");
             let dur = format_duration_ms(track.duration_ms);
             ListItem::new(Line::from(vec![
-                Span::styled(title, Style::default().fg(Color::White)),
+                Span::styled(title, Style::default().fg(state.theme.text)),
                 Span::styled(
                     format!("  —  {artist}  [{album}]  ({dur})"),
-                    Style::default().fg(Color::Gray),
+                    Style::default().fg(state.theme.muted),
                 ),
             ]))
         })
         .collect();
-    render_selectable_list(frame, area, block, items, win_selected, is_focused);
+    render_selectable_list(
+        frame,
+        area,
+        block,
+        items,
+        win_selected,
+        is_focused,
+        &state.theme,
+    );
 }
 
 pub(crate) fn render_albums(
@@ -68,6 +77,7 @@ pub(crate) fn render_albums(
             block,
             "No albums indexed in library yet.",
             "Albums appear automatically when tagged tracks are scanned.",
+            &state.theme,
         );
         return;
     }
@@ -82,15 +92,23 @@ pub(crate) fn render_albums(
                 .map_or_else(String::new, |y| format!(" ({y})"));
             let count = state.library.track_count_for_album(album.id);
             ListItem::new(Line::from(vec![
-                Span::styled(album.name.as_str(), Style::default().fg(Color::White)),
+                Span::styled(album.name.as_str(), Style::default().fg(state.theme.text)),
                 Span::styled(
                     format!("{year}  —  {count} track(s)"),
-                    Style::default().fg(Color::Gray),
+                    Style::default().fg(state.theme.muted),
                 ),
             ]))
         })
         .collect();
-    render_selectable_list(frame, area, block, items, win_selected, is_focused);
+    render_selectable_list(
+        frame,
+        area,
+        block,
+        items,
+        win_selected,
+        is_focused,
+        &state.theme,
+    );
 }
 
 pub(crate) fn render_artists(
@@ -108,6 +126,7 @@ pub(crate) fn render_artists(
             block,
             "No artists indexed in library yet.",
             "Artists appear automatically when tagged tracks are scanned.",
+            &state.theme,
         );
         return;
     }
@@ -119,15 +138,23 @@ pub(crate) fn render_artists(
         .map(|artist| {
             let count = state.library.track_count_for_artist(artist.id);
             ListItem::new(Line::from(vec![
-                Span::styled(artist.name.as_str(), Style::default().fg(Color::White)),
+                Span::styled(artist.name.as_str(), Style::default().fg(state.theme.text)),
                 Span::styled(
                     format!("  —  {count} track(s)"),
-                    Style::default().fg(Color::Gray),
+                    Style::default().fg(state.theme.muted),
                 ),
             ]))
         })
         .collect();
-    render_selectable_list(frame, area, block, items, win_selected, is_focused);
+    render_selectable_list(
+        frame,
+        area,
+        block,
+        items,
+        win_selected,
+        is_focused,
+        &state.theme,
+    );
 }
 
 pub(crate) fn render_favorites(
@@ -145,6 +172,7 @@ pub(crate) fn render_favorites(
             block,
             "No favorite tracks yet.",
             "Mark tracks as favorites to access them quickly here.",
+            &state.theme,
         );
         return;
     }
@@ -158,16 +186,24 @@ pub(crate) fn render_favorites(
             let artist = fav.track.artist.as_deref().unwrap_or("Unknown Artist");
             let missing = if fav.file_exists { "" } else { " [missing]" };
             ListItem::new(Line::from(vec![
-                Span::styled("* ", Style::default().fg(Color::Yellow)),
-                Span::styled(title, Style::default().fg(Color::White)),
+                Span::styled("* ", Style::default().fg(state.theme.paused)),
+                Span::styled(title, Style::default().fg(state.theme.text)),
                 Span::styled(
                     format!("  —  {artist}{missing}"),
-                    Style::default().fg(Color::Gray),
+                    Style::default().fg(state.theme.muted),
                 ),
             ]))
         })
         .collect();
-    render_selectable_list(frame, area, block, items, win_selected, is_focused);
+    render_selectable_list(
+        frame,
+        area,
+        block,
+        items,
+        win_selected,
+        is_focused,
+        &state.theme,
+    );
 }
 
 pub(crate) fn render_recently_played(
@@ -185,6 +221,7 @@ pub(crate) fn render_recently_played(
             block,
             "No recently played tracks.",
             "Playback history entries will appear here after listening.",
+            &state.theme,
         );
         return;
     }
@@ -198,15 +235,23 @@ pub(crate) fn render_recently_played(
             let artist = entry.track.artist.as_deref().unwrap_or("Unknown Artist");
             let dur = format_duration_ms(Some(entry.playback_duration_ms));
             ListItem::new(Line::from(vec![
-                Span::styled(title, Style::default().fg(Color::White)),
+                Span::styled(title, Style::default().fg(state.theme.text)),
                 Span::styled(
                     format!("  —  {artist}  (played {dur})"),
-                    Style::default().fg(Color::Gray),
+                    Style::default().fg(state.theme.muted),
                 ),
             ]))
         })
         .collect();
-    render_selectable_list(frame, area, block, items, win_selected, is_focused);
+    render_selectable_list(
+        frame,
+        area,
+        block,
+        items,
+        win_selected,
+        is_focused,
+        &state.theme,
+    );
 }
 
 pub(crate) fn render_search(
@@ -234,9 +279,9 @@ pub(crate) fn render_search(
         "Query ('/' to edit)"
     };
     let input_border = if state.text_input_active {
-        Style::default().fg(Color::Yellow)
+        Style::default().fg(state.theme.paused)
     } else {
-        Style::default().fg(Color::DarkGray)
+        Style::default().fg(state.theme.border_unfocused)
     };
     let input = Paragraph::new(format!("> {}{cursor_glyph}", state.search.query)).block(
         Block::default()
@@ -254,6 +299,7 @@ pub(crate) fn render_search(
             results_block,
             "Type to search tracks, artists, and albums.",
             "Press '/' to focus search input, Up/Down to navigate, 'a' to enqueue.",
+            &state.theme,
         );
         return;
     }
@@ -264,6 +310,7 @@ pub(crate) fn render_search(
             results_block,
             &format!("No matching results for '{}'.", state.search.query),
             "Try a shorter or partial query.",
+            &state.theme,
         );
         return;
     }
@@ -279,9 +326,9 @@ pub(crate) fn render_search(
         .map(|item| {
             let badge = format!("[{}] ", item.category_label());
             let badge_color = match item.category_label() {
-                "Track" => Color::Cyan,
-                "Artist" => Color::Green,
-                _ => Color::Yellow,
+                "Track" => state.theme.accent,
+                "Artist" => state.theme.playing,
+                _ => state.theme.paused,
             };
             let detail = match item {
                 SearchResultItem::Track(t) => {
@@ -296,8 +343,8 @@ pub(crate) fn render_search(
             };
             ListItem::new(Line::from(vec![
                 Span::styled(badge, Style::default().fg(badge_color)),
-                Span::styled(item.display_title(), Style::default().fg(Color::White)),
-                Span::styled(detail, Style::default().fg(Color::Gray)),
+                Span::styled(item.display_title(), Style::default().fg(state.theme.text)),
+                Span::styled(detail, Style::default().fg(state.theme.muted)),
             ]))
         })
         .collect();
@@ -309,6 +356,7 @@ pub(crate) fn render_search(
         items,
         win_selected,
         is_focused,
+        &state.theme,
     );
 }
 

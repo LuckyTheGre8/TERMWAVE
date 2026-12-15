@@ -2,7 +2,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 
@@ -19,22 +19,25 @@ pub(crate) fn render_home(
         Line::from(Span::styled(
             "Library Overview",
             Style::default()
-                .fg(Color::White)
+                .fg(state.theme.text)
                 .add_modifier(Modifier::BOLD),
         )),
-        Line::from(format!(
-            "Tracks: {}  |  Albums: {}  |  Artists: {}  |  Playlists: {}  |  Favorites: {}",
-            state.library.tracks.len(),
-            state.library.albums.len(),
-            state.library.artists.len(),
-            state.library.playlists.len(),
-            state.library.favorites.len(),
+        Line::from(Span::styled(
+            format!(
+                "Tracks: {}  |  Albums: {}  |  Artists: {}  |  Playlists: {}  |  Favorites: {}",
+                state.library.tracks.len(),
+                state.library.albums.len(),
+                state.library.artists.len(),
+                state.library.playlists.len(),
+                state.library.favorites.len(),
+            ),
+            Style::default().fg(state.theme.text),
         )),
         Line::from(""),
         Line::from(Span::styled(
             "Now Playing",
             Style::default()
-                .fg(Color::White)
+                .fg(state.theme.text)
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from(vec![
@@ -44,32 +47,32 @@ pub(crate) fn render_home(
                     .fg(np.state_color)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(np.title.as_str(), Style::default().fg(Color::White)),
+            Span::styled(np.title.as_str(), Style::default().fg(state.theme.text)),
         ]),
     ];
     if np.has_track {
         lines.push(Line::from(Span::styled(
             format!("Artist: {}  |  Album: {}", np.artist, np.album),
-            Style::default().fg(Color::Gray),
+            Style::default().fg(state.theme.muted),
         )));
         lines.push(Line::from(Span::styled(
             format!("Source:  {}", np.source_format_label),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(state.theme.muted),
         )));
         lines.push(Line::from(Span::styled(
             format!("Decoded: {}", np.decoded_format_label),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(state.theme.muted),
         )));
         lines.push(Line::from(Span::styled(
             format!(
                 "Output:  {}  |  {}",
                 np.output_format_label, np.output_status_label
             ),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(state.theme.muted),
         )));
         lines.push(Line::from(Span::styled(
             format!("Stats:   {}", np.stats_line),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(state.theme.muted),
         )));
         if state.config.playback.visualizer.enabled && !state.visualizer_bands.is_empty() {
             let bars = crate::audio::render_spectrum_string(

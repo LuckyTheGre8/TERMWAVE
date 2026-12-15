@@ -5,7 +5,7 @@ use std::path::Path;
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, LineGauge, List, ListItem, ListState, Paragraph};
 
@@ -211,7 +211,7 @@ pub fn render_dashboard(frame: &mut Frame, state: &TuiState) {
     render_playback_bar(frame, layout.playback_bar, state, &np);
 
     if state.show_help {
-        render_help_overlay(frame, area);
+        render_help_overlay(frame, area, &state.theme);
     }
 }
 
@@ -235,17 +235,23 @@ fn render_header(frame: &mut Frame, area: Rect, state: &TuiState, np: &NowPlayin
         Span::styled(
             " TERMWAVE ",
             Style::default()
-                .fg(Color::Cyan)
+                .fg(state.theme.accent)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw("— "),
-        Span::styled(status_text, Style::default().fg(Color::Gray)),
+        Span::styled("— ", Style::default().fg(state.theme.muted)),
+        Span::styled(status_text, Style::default().fg(state.theme.muted)),
     ]);
 
     let widget = if area.height >= 3 {
-        Paragraph::new(line)
-            .alignment(Alignment::Left)
-            .block(Block::default().borders(Borders::ALL).title("Termwave"))
+        Paragraph::new(line).alignment(Alignment::Left).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(state.theme.border_unfocused))
+                .title(Span::styled(
+                    "Termwave",
+                    Style::default().fg(state.theme.accent),
+                )),
+        )
     } else {
         Paragraph::new(line).alignment(Alignment::Left)
     };
@@ -309,11 +315,12 @@ pub(crate) fn render_empty_section(
     block: Block<'_>,
     headline: &str,
     hint: &str,
+    theme: &super::theme::TuiTheme,
 ) {
     let lines = vec![
-        Line::from(Span::styled(headline, Style::default().fg(Color::White))),
+        Line::from(Span::styled(headline, Style::default().fg(theme.text))),
         Line::from(""),
-        Line::from(Span::styled(hint, Style::default().fg(Color::DarkGray))),
+        Line::from(Span::styled(hint, Style::default().fg(theme.muted))),
     ];
     let paragraph = Paragraph::new(lines)
         .alignment(Alignment::Left)
@@ -328,15 +335,16 @@ pub(crate) fn render_selectable_list(
     items: Vec<ListItem<'_>>,
     selected: Option<usize>,
     is_focused: bool,
+    theme: &super::theme::TuiTheme,
 ) {
     let highlight_style = if is_focused {
         Style::default()
-            .fg(Color::Black)
-            .bg(Color::Cyan)
+            .fg(theme.highlight_fg)
+            .bg(theme.highlight_bg)
             .add_modifier(Modifier::BOLD)
     } else {
         Style::default()
-            .fg(Color::Cyan)
+            .fg(theme.accent)
             .add_modifier(Modifier::BOLD)
     };
 
@@ -423,11 +431,11 @@ fn render_playback_bar(frame: &mut Frame, area: Rect, state: &TuiState, np: &Now
                 .fg(np.state_color)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw("  |  "),
+        Span::styled("  |  ", Style::default().fg(state.theme.muted)),
         Span::styled(
             np.title.as_str(),
             Style::default()
-                .fg(Color::White)
+                .fg(state.theme.text)
                 .add_modifier(Modifier::BOLD),
         ),
     ];
@@ -435,20 +443,20 @@ fn render_playback_bar(frame: &mut Frame, area: Rect, state: &TuiState, np: &Now
     if np.has_track {
         top_spans.push(Span::styled(
             format!("  —  {}  [{}]", np.artist, np.album),
-            Style::default().fg(Color::Gray),
+            Style::default().fg(state.theme.muted),
         ));
     }
     if let Some(queue) = np.queue_label.as_deref() {
         top_spans.push(Span::styled(
             format!("  {queue}"),
-            Style::default().fg(Color::Cyan),
+            Style::default().fg(state.theme.accent),
         ));
     }
 
     let bottom_line = if let Some(err) = np.last_error.as_deref() {
         Line::from(Span::styled(
             format!("Error: {err}"),
-            Style::default().fg(Color::Red),
+            Style::default().fg(state.theme.error),
         ))
     } else {
         let shuffle_label = if state.shuffle_enabled { "On" } else { "Off" };
@@ -467,7 +475,7 @@ fn render_playback_bar(frame: &mut Frame, area: Rect, state: &TuiState, np: &Now
                 np.audio_info,
                 np.output_status_label
             ),
-            Style::default().fg(Color::DarkGray),
+            Style::default().fg(state.theme.muted),
         ))
     };
 
@@ -498,19 +506,20 @@ fn render_playback_bar(frame: &mut Frame, area: Rect, state: &TuiState, np: &Now
             .split(rows[1]);
 
         frame.render_widget(
-            Paragraph::new(np.elapsed_label.as_str()).style(Style::default().fg(Color::Cyan)),
+            Paragraph::new(np.elapsed_label.as_str())
+                .style(Style::default().fg(state.theme.accent)),
             progress_cols[0],
         );
         let gauge = LineGauge::default()
-            .filled_style(Style::default().fg(Color::Cyan))
-            .unfilled_style(Style::default().fg(Color::DarkGray))
+            .filled_style(Style::default().fg(state.theme.progress_filled))
+            .unfilled_style(Style::default().fg(state.theme.progress_track))
             .label("")
             .ratio(np.progress_ratio);
         frame.render_widget(gauge, progress_cols[1]);
         frame.render_widget(
             Paragraph::new(np.total_label.as_str())
                 .alignment(Alignment::Right)
-                .style(Style::default().fg(Color::Gray)),
+                .style(Style::default().fg(state.theme.muted)),
             progress_cols[2],
         );
 
@@ -530,5 +539,41 @@ pub(crate) fn region_border_style(focused: bool, theme: &super::theme::TuiTheme)
         Style::default().fg(theme.border_focused)
     } else {
         Style::default().fg(theme.border_unfocused)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{ThemeConfig, ThemePreset};
+    use crate::tui::theme::TuiTheme;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    #[test]
+    fn header_and_playback_bar_use_active_theme_colors_instead_of_hardcoded_ansi() {
+        let nord_cfg = ThemeConfig::from_preset(ThemePreset::Nord);
+        let nord = TuiTheme::from_config(&nord_cfg);
+        let mut state = TuiState::new();
+        state.theme = nord;
+
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_dashboard(frame, &state))
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        let header_has_accent = (0..100).any(|x| buf[(x, 1)].fg == nord.accent);
+        assert!(
+            header_has_accent,
+            "expected header to render using Nord theme.accent"
+        );
+        let playback_has_track_color = (0..100)
+            .any(|x| buf[(x, 21)].fg == nord.progress_track || buf[(x, 21)].fg == nord.accent);
+        assert!(
+            playback_has_track_color,
+            "expected playback bar to render using Nord theme tokens"
+        );
     }
 }

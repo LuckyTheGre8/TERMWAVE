@@ -2,7 +2,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, ListItem, Paragraph};
 
@@ -46,17 +46,17 @@ pub(crate) fn render_playlists(
             " Saved Playlists ",
             Style::default()
                 .fg(if left_focused {
-                    Color::Cyan
+                    state.theme.accent
                 } else {
-                    Color::White
+                    state.theme.text
                 })
                 .add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(if left_focused {
-            Color::Cyan
+            state.theme.border_focused
         } else {
-            Color::DarkGray
+            state.theme.border_unfocused
         }));
 
     let left_rows = panes[0].height.saturating_sub(2) as usize;
@@ -67,6 +67,7 @@ pub(crate) fn render_playlists(
             left_block,
             "No saved playlists yet.",
             "Press 'z' to create one or 'w' to save the active queue.",
+            &state.theme,
         );
     } else {
         let selected = state.library.selected_playlist_index();
@@ -81,10 +82,10 @@ pub(crate) fn render_playlists(
                     format!("{} tracks", pl.track_count)
                 };
                 ListItem::new(Line::from(vec![
-                    Span::styled(pl.name.as_str(), Style::default().fg(Color::White)),
+                    Span::styled(pl.name.as_str(), Style::default().fg(state.theme.text)),
                     Span::styled(
                         format!("  ({suffix})"),
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(state.theme.muted),
                     ),
                 ]))
             })
@@ -96,6 +97,7 @@ pub(crate) fn render_playlists(
             items,
             win_selected,
             left_focused,
+            &state.theme,
         );
     }
 
@@ -108,17 +110,17 @@ pub(crate) fn render_playlists(
             right_title,
             Style::default()
                 .fg(if right_focused {
-                    Color::Cyan
+                    state.theme.accent
                 } else {
-                    Color::White
+                    state.theme.text
                 })
                 .add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(if right_focused {
-            Color::Cyan
+            state.theme.border_focused
         } else {
-            Color::DarkGray
+            state.theme.border_unfocused
         }));
 
     let right_rows = panes[1].height.saturating_sub(2) as usize;
@@ -129,6 +131,7 @@ pub(crate) fn render_playlists(
             right_block,
             "No playlist selected.",
             "Create a playlist with 'z' or save the queue with 'w'.",
+            &state.theme,
         );
     } else if state.library.playlist_tracks.is_empty() {
         render_empty_section(
@@ -137,6 +140,7 @@ pub(crate) fn render_playlists(
             right_block,
             "Playlist is empty.",
             "Select a track in Library/Search and press 'b' to add it here.",
+            &state.theme,
         );
     } else {
         let selected = state.library.selected_playlist_track_index();
@@ -151,12 +155,12 @@ pub(crate) fn render_playlists(
                 ListItem::new(Line::from(vec![
                     Span::styled(
                         format!("{:>2}. ", entry.position + 1),
-                        Style::default().fg(Color::DarkGray),
+                        Style::default().fg(state.theme.muted),
                     ),
-                    Span::styled(title, Style::default().fg(Color::White)),
+                    Span::styled(title, Style::default().fg(state.theme.text)),
                     Span::styled(
                         format!(" — {artist}  [{duration}]"),
-                        Style::default().fg(Color::Gray),
+                        Style::default().fg(state.theme.muted),
                     ),
                 ]))
             })
@@ -168,6 +172,7 @@ pub(crate) fn render_playlists(
             items,
             win_selected,
             right_focused,
+            &state.theme,
         );
     }
 
@@ -182,19 +187,22 @@ pub(crate) fn render_playlists(
                 Span::styled(
                     label,
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(state.theme.accent)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(prompt.buffer.as_str(), Style::default().fg(Color::White)),
+                Span::styled(
+                    prompt.buffer.as_str(),
+                    Style::default().fg(state.theme.text),
+                ),
                 Span::styled(
                     "_  (Enter: confirm | Esc: cancel)",
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(state.theme.muted),
                 ),
             ])
         } else if let Some(status) = &state.playlist_status {
             Line::from(Span::styled(
                 status.as_str(),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(state.theme.paused),
             ))
         } else {
             Line::from("")

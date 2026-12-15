@@ -4,7 +4,7 @@ use std::path::Path;
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, ListItem};
 
@@ -26,6 +26,7 @@ pub(crate) fn render_queue(
             block,
             "Playback queue is empty.",
             "Select a track in Library, Favorites, or Recently Played and press 'a' to queue it.",
+            &state.theme,
         );
         return;
     }
@@ -51,22 +52,30 @@ pub(crate) fn render_queue(
             ListItem::new(Line::from(vec![
                 Span::styled(
                     format!("{marker}{:>2}. ", index + 1),
-                    Style::default().fg(Color::DarkGray),
+                    Style::default().fg(state.theme.muted),
                 ),
                 Span::styled(
                     name,
                     if is_current {
                         Style::default()
-                            .fg(Color::Cyan)
+                            .fg(state.theme.accent)
                             .add_modifier(Modifier::BOLD)
                     } else {
-                        Style::default().fg(Color::White)
+                        Style::default().fg(state.theme.text)
                     },
                 ),
-                Span::styled(suffix, Style::default().fg(Color::Green)),
+                Span::styled(suffix, Style::default().fg(state.theme.playing)),
             ]))
         })
         .collect();
 
-    render_selectable_list(frame, area, block, items, win_selected, is_focused);
+    render_selectable_list(
+        frame,
+        area,
+        block,
+        items,
+        win_selected,
+        is_focused,
+        &state.theme,
+    );
 }

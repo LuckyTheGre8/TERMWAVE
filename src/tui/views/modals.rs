@@ -2,13 +2,14 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 
 use super::super::keymap::DOCUMENTED_SHORTCUTS;
+use super::super::theme::TuiTheme;
 
-pub(crate) fn render_help_overlay(frame: &mut Frame, area: Rect) {
+pub(crate) fn render_help_overlay(frame: &mut Frame, area: Rect, theme: &TuiTheme) {
     let width = area.width.saturating_sub(6).min(68).max(20.min(area.width));
     let height = area
         .height
@@ -28,28 +29,31 @@ pub(crate) fn render_help_overlay(frame: &mut Frame, area: Rect) {
                 Span::styled(
                     format!("{:<18}", s.key),
                     Style::default()
-                        .fg(Color::Cyan)
+                        .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     format!("{:<15}", format!("[{}]", s.scope)),
-                    Style::default().fg(Color::Yellow),
+                    Style::default().fg(theme.paused),
                 ),
-                Span::styled(s.description, Style::default().fg(Color::White)),
+                Span::styled(s.description, Style::default().fg(theme.text)),
             ])
         })
         .collect();
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
         "Press ?, Esc, or q to close help",
-        Style::default().fg(Color::DarkGray),
+        Style::default().fg(theme.muted),
     )));
 
     let help = Paragraph::new(lines).alignment(Alignment::Left).block(
         Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan))
-            .title("Keyboard Shortcuts"),
+            .border_style(Style::default().fg(theme.border_focused))
+            .title(Span::styled(
+                "Keyboard Shortcuts",
+                Style::default().fg(theme.accent),
+            )),
     );
     frame.render_widget(help, popup);
 }
