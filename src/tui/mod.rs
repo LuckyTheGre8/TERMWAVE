@@ -1471,7 +1471,8 @@ mod tests {
         let wide = DashboardLayout::compute(Rect::new(0, 0, 120, 40));
         assert!(wide.sidebar.is_some());
         assert_eq!(wide.sidebar.unwrap().width, 22);
-        assert_eq!(wide.header.height, 3);
+        assert_eq!(wide.header.height, 1);
+        assert_eq!(wide.main_content.height, 34);
         assert_eq!(wide.playback_bar.height, 5);
 
         let medium = DashboardLayout::compute(Rect::new(0, 0, 60, 14));

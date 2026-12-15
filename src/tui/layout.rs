@@ -10,6 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, LineGauge, List, ListItem, ListState, Paragraph};
 
 use super::views::{render_help_overlay, render_main_content};
+use super::widgets::{fit_text, pill_badge, theme_pill};
 use super::{NowPlayingInfo, TuiState};
 
 /// Primary navigation sections displayed in the sidebar.
@@ -137,7 +138,7 @@ pub struct DashboardLayout {
 impl DashboardLayout {
     /// Computes responsive dashboard regions for the given terminal viewport `area`.
     pub fn compute(area: Rect) -> Self {
-        let header_height = if area.height < 12 { 1 } else { 3 };
+        let header_height = 1;
         let playback_height = if area.height < 14 {
             3
         } else if area.height < 18 {
@@ -216,47 +217,102 @@ pub fn render_dashboard(frame: &mut Frame, state: &TuiState) {
 }
 
 fn render_header(frame: &mut Frame, area: Rect, state: &TuiState, np: &NowPlayingInfo) {
-    let scan_suffix = state
-        .scan_status
-        .as_deref()
-        .map(|s| format!("  |  {s}"))
-        .unwrap_or_default();
-    let status_text = format!(
-        "v{}  |  {}  |  {}  |  {}x{}{}",
-        env!("CARGO_PKG_VERSION"),
-        state.active_section.label(),
-        np.state_label,
-        state.terminal_size.0,
-        state.terminal_size.1,
-        scan_suffix
-    );
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
 
-    let line = Line::from(vec![
-        Span::styled(
-            " TERMWAVE ",
-            Style::default()
-                .fg(state.theme.accent)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled("— ", Style::default().fg(state.theme.muted)),
-        Span::styled(status_text, Style::default().fg(state.theme.muted)),
-    ]);
-
-    let widget = if area.height >= 3 {
-        Paragraph::new(line).alignment(Alignment::Left).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(state.theme.border_unfocused))
-                .title(Span::styled(
-                    "Termwave",
-                    Style::default().fg(state.theme.accent),
-                )),
-        )
+    let brand = if area.width >= 44 {
+        pill_badge("◆ TERMWAVE", state.theme.highlight_fg, state.theme.accent)
     } else {
-        Paragraph::new(line).alignment(Alignment::Left)
+        pill_badge("TERMWAVE", state.theme.highlight_fg, state.theme.accent)
     };
 
-    frame.render_widget(widget, area);
+    let mut left_spans = vec![
+        brand,
+        Span::styled("  ", Style::default().fg(state.theme.muted)),
+        Span::styled(
+            state.active_section.label(),
+            Style::default()
+                .fg(state.theme.text)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+
+    if let Some(scan) = state.scan_status.as_deref() {
+        left_spans.push(Span::styled(
+            "  •  ",
+            Style::default().fg(state.theme.muted),
+        ));
+        left_spans.push(pill_badge(
+            scan,
+            state.theme.highlight_fg,
+            state.theme.paused,
+        ));
+    }
+
+    let mut right_spans = Vec::new();
+    if area.width >= 60 {
+        if np.has_track {
+            if np.output_status_label.contains("Bit-Perfect") {
+                right_spans.push(pill_badge(
+                    "BIT-PERFECT",
+                    state.theme.highlight_fg,
+                    state.theme.playing,
+                ));
+                right_spans.push(Span::raw(" "));
+            } else if np.output_status_label.contains("Resampl") {
+                right_spans.push(pill_badge(
+                    "RESAMPLED",
+                    state.theme.highlight_fg,
+                    state.theme.paused,
+                ));
+                right_spans.push(Span::raw(" "));
+            }
+            right_spans.push(theme_pill(&fit_text(&np.audio_info, 28), &state.theme));
+            right_spans.push(Span::raw(" "));
+        } else {
+            right_spans.push(Span::styled(
+                format!("{}  ", np.state_label),
+                Style::default().fg(np.state_color),
+            ));
+        }
+
+        if area.width >= 88 {
+            right_spans.push(Span::styled(
+                format!("v{}  ", env!("CARGO_PKG_VERSION")),
+                Style::default().fg(state.theme.muted),
+            ));
+        }
+        right_spans.push(theme_pill("? Help", &state.theme));
+    }
+
+    if right_spans.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(left_spans)).alignment(Alignment::Left),
+            area,
+        );
+    } else {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Min(18),
+                Constraint::Length(right_width(&right_spans)),
+            ])
+            .split(area);
+        frame.render_widget(
+            Paragraph::new(Line::from(left_spans)).alignment(Alignment::Left),
+            cols[0],
+        );
+        frame.render_widget(
+            Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right),
+            cols[1],
+        );
+    }
+}
+
+fn right_width(spans: &[Span<'_>]) -> u16 {
+    let chars: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    u16::try_from(chars).unwrap_or(u16::MAX)
 }
 
 fn render_sidebar(frame: &mut Frame, area: Rect, state: &TuiState) {
@@ -564,10 +620,12 @@ mod tests {
             .unwrap();
 
         let buf = terminal.backend().buffer();
-        let header_has_accent = (0..100).any(|x| buf[(x, 1)].fg == nord.accent);
+        // Compact 1-row borderless header renders brand pill on row 0 using theme tokens.
+        let header_has_accent =
+            (0..100).any(|x| buf[(x, 0)].bg == nord.accent || buf[(x, 0)].fg == nord.accent);
         assert!(
             header_has_accent,
-            "expected header to render using Nord theme.accent"
+            "expected compact header to render using Nord theme.accent"
         );
         let playback_has_track_color = (0..100)
             .any(|x| buf[(x, 21)].fg == nord.progress_track || buf[(x, 21)].fg == nord.accent);
@@ -575,5 +633,30 @@ mod tests {
             playback_has_track_color,
             "expected playback bar to render using Nord theme tokens"
         );
+    }
+
+    #[test]
+    fn compact_single_row_header_frees_vertical_space_and_renders_badges() {
+        let mut state = TuiState::new();
+        state.scan_status = Some("Scanning 42 files".to_string());
+
+        for width in [40u16, 60u16, 110u16] {
+            let layout = DashboardLayout::compute(Rect::new(0, 0, width, 24));
+            assert_eq!(layout.header.height, 1);
+            assert_eq!(layout.main_content.height, 18);
+
+            let backend = TestBackend::new(width, 24);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| render_dashboard(frame, &state))
+                .unwrap();
+            let row0: String = (0..width)
+                .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+                .collect();
+            assert!(row0.contains("TERMWAVE"));
+            if width >= 60 {
+                assert!(row0.contains("? Help"));
+            }
+        }
     }
 }
