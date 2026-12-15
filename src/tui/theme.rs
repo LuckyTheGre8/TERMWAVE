@@ -17,6 +17,13 @@ pub struct TuiTheme {
     pub playing: Color,
     pub paused: Color,
     pub error: Color,
+    pub surface: Color,
+    pub surface_alt: Color,
+    pub badge_bg: Color,
+    pub badge_fg: Color,
+    pub accent_secondary: Color,
+    pub progress_filled: Color,
+    pub progress_track: Color,
 }
 
 impl Default for TuiTheme {
@@ -40,6 +47,13 @@ impl TuiTheme {
             playing: resolve_color(&config.playing, Color::Green),
             paused: resolve_color(&config.paused, Color::Yellow),
             error: resolve_color(&config.error, Color::Red),
+            surface: resolve_color(&config.surface, Color::Reset),
+            surface_alt: resolve_color(&config.surface_alt, Color::Rgb(20, 24, 32)),
+            badge_bg: resolve_color(&config.badge_bg, Color::Rgb(27, 38, 56)),
+            badge_fg: resolve_color(&config.badge_fg, Color::LightCyan),
+            accent_secondary: resolve_color(&config.accent_secondary, Color::LightBlue),
+            progress_filled: resolve_color(&config.progress_filled, Color::Cyan),
+            progress_track: resolve_color(&config.progress_track, Color::DarkGray),
         }
     }
 }
@@ -63,6 +77,25 @@ fn resolve_color(raw: &str, fallback: Color) -> Color {
         Ok(ColorSpec::LightMagenta) => Color::LightMagenta,
         Ok(ColorSpec::LightCyan) => Color::LightCyan,
         Ok(ColorSpec::Rgb(r, g, b)) => Color::Rgb(r, g, b),
+        Ok(ColorSpec::Reset) => Color::Reset,
         Err(_) => fallback,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ThemePreset;
+
+    #[test]
+    fn resolves_semantic_surface_badge_and_progress_tokens_across_presets() {
+        for preset in ThemePreset::BUILTIN {
+            let cfg = ThemeConfig::from_preset(preset);
+            cfg.validate().unwrap();
+            let resolved = TuiTheme::from_config(&cfg);
+            assert_eq!(resolved.surface, Color::Reset);
+            assert_ne!(resolved.progress_filled, resolved.progress_track);
+            assert_ne!(resolved.badge_fg, resolved.badge_bg);
+        }
     }
 }

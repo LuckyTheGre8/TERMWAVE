@@ -131,12 +131,14 @@ pub enum ColorSpec {
     LightMagenta,
     LightCyan,
     Rgb(u8, u8, u8),
+    Reset,
 }
 
 /// Parses a named terminal color or `#RRGGBB` hex color string.
 pub fn parse_color_spec(raw: &str) -> Result<ColorSpec, ConfigError> {
     let normalized = raw.trim().to_ascii_lowercase();
     match normalized.as_str() {
+        "reset" | "default" => Ok(ColorSpec::Reset),
         "black" => Ok(ColorSpec::Black),
         "red" => Ok(ColorSpec::Red),
         "green" => Ok(ColorSpec::Green),
@@ -198,6 +200,20 @@ pub struct ThemeConfig {
     pub paused: String,
     /// Color for error messages.
     pub error: String,
+    /// Primary surface background color (`reset` or `#RRGGBB`).
+    pub surface: String,
+    /// Alternating row/card surface background color.
+    pub surface_alt: String,
+    /// Pill badge background color.
+    pub badge_bg: String,
+    /// Pill badge foreground text color.
+    pub badge_fg: String,
+    /// Secondary accent color for breadcrumbs and sub-headers.
+    pub accent_secondary: String,
+    /// Filled portion color of seek/progress bars.
+    pub progress_filled: String,
+    /// Unfilled track color of seek/progress bars.
+    pub progress_track: String,
 }
 
 impl Default for ThemeConfig {
@@ -222,6 +238,13 @@ impl ThemeConfig {
                 playing: "green".into(),
                 paused: "yellow".into(),
                 error: "red".into(),
+                surface: "reset".into(),
+                surface_alt: "#141820".into(),
+                badge_bg: "#1b2638".into(),
+                badge_fg: "light_cyan".into(),
+                accent_secondary: "light_blue".into(),
+                progress_filled: "cyan".into(),
+                progress_track: "dark_gray".into(),
             },
             ThemePreset::Ocean => Self {
                 preset,
@@ -235,6 +258,13 @@ impl ThemeConfig {
                 playing: "light_green".into(),
                 paused: "yellow".into(),
                 error: "light_red".into(),
+                surface: "reset".into(),
+                surface_alt: "#0f1e2e".into(),
+                badge_bg: "#173047".into(),
+                badge_fg: "light_cyan".into(),
+                accent_secondary: "cyan".into(),
+                progress_filled: "light_blue".into(),
+                progress_track: "dark_gray".into(),
             },
             ThemePreset::Amber => Self {
                 preset,
@@ -248,6 +278,13 @@ impl ThemeConfig {
                 playing: "light_green".into(),
                 paused: "light_yellow".into(),
                 error: "light_red".into(),
+                surface: "reset".into(),
+                surface_alt: "#1f1910".into(),
+                badge_bg: "#332613".into(),
+                badge_fg: "light_yellow".into(),
+                accent_secondary: "#ffb454".into(),
+                progress_filled: "yellow".into(),
+                progress_track: "dark_gray".into(),
             },
             ThemePreset::Forest => Self {
                 preset,
@@ -261,6 +298,13 @@ impl ThemeConfig {
                 playing: "light_cyan".into(),
                 paused: "yellow".into(),
                 error: "red".into(),
+                surface: "reset".into(),
+                surface_alt: "#121f17".into(),
+                badge_bg: "#1b3324".into(),
+                badge_fg: "light_green".into(),
+                accent_secondary: "light_cyan".into(),
+                progress_filled: "green".into(),
+                progress_track: "dark_gray".into(),
             },
             ThemePreset::Monochrome => Self {
                 preset,
@@ -274,6 +318,13 @@ impl ThemeConfig {
                 playing: "white".into(),
                 paused: "gray".into(),
                 error: "light_red".into(),
+                surface: "reset".into(),
+                surface_alt: "#1a1a1a".into(),
+                badge_bg: "#2b2b2b".into(),
+                badge_fg: "white".into(),
+                accent_secondary: "gray".into(),
+                progress_filled: "white".into(),
+                progress_track: "dark_gray".into(),
             },
         }
     }
@@ -291,6 +342,13 @@ impl ThemeConfig {
             &self.playing,
             &self.paused,
             &self.error,
+            &self.surface,
+            &self.surface_alt,
+            &self.badge_bg,
+            &self.badge_fg,
+            &self.accent_secondary,
+            &self.progress_filled,
+            &self.progress_track,
         ] {
             parse_color_spec(field)?;
         }
@@ -1379,5 +1437,22 @@ playlist_dir = "/media/playlists"
         assert_eq!(entries, vec!["config.toml".to_string()]);
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn deserializes_v3_theme_without_new_surface_tokens_using_defaults() {
+        let partial_v3 = r#"
+version = 3
+
+[theme]
+preset = "midnight"
+accent = "cyan"
+"#;
+        let parsed: AppConfig = toml::from_str(partial_v3).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.theme.surface, "reset");
+        assert_eq!(parsed.theme.progress_filled, "cyan");
+        assert_eq!(parsed.theme.progress_track, "dark_gray");
+        assert!(!parsed.theme.badge_bg.is_empty());
     }
 }
