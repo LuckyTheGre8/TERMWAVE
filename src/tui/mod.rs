@@ -12,6 +12,7 @@ pub mod now_playing;
 pub mod search;
 pub mod terminal;
 pub mod theme;
+pub mod views;
 
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
