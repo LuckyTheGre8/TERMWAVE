@@ -96,7 +96,7 @@ jobs:
           key: test-${{ matrix.os }}
 
       - name: Run unit, integration, and doc tests
-        run: cargo test --locked
+        run: cargo test --locked -- --test-threads=1
 
   msrv-and-docs:
     name: MSRV (1.87.0) & Docs
@@ -126,12 +126,150 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --locked --no-deps
 
+  license-and-package:
+    name: License Audit & Package Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux audio development dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: package-check
+
+      - name: Verify transitive dependency SPDX licenses
+        run: |
+          python3 - <<'EOF'
+          import json
+          import re
+          import subprocess
+          import sys
+
+          ALLOWED = {
+              "MIT",
+              "Apache-2.0",
+              "Apache-2.0 WITH LLVM-exception",
+              "0BSD",
+              "MIT-0",
+              "CC0-1.0",
+              "Unlicense",
+              "BSD-2-Clause",
+              "BSD-3-Clause",
+              "ISC",
+              "Zlib",
+              "BSL-1.0",
+              "Unicode-3.0",
+              "Unicode-DFS-2016",
+              "CDLA-Permissive-2.0",
+              "MPL-2.0",
+          }
+
+          def eval_spdx(expr: str) -> bool:
+              expr = expr.strip()
+              if expr.startswith("(") and expr.endswith(")"):
+                  depth = 0
+                  wrapped = True
+                  for i, ch in enumerate(expr):
+                      if ch == "(":
+                          depth += 1
+                      elif ch == ")":
+                          depth -= 1
+                          if depth == 0 and i < len(expr) - 1:
+                              wrapped = False
+                              break
+                  if wrapped:
+                      expr = expr[1:-1].strip()
+
+              # Split top-level OR / slash disjunctions first
+              depth = 0
+              or_parts = []
+              last = 0
+              i = 0
+              while i < len(expr):
+                  ch = expr[i]
+                  if ch == "(":
+                      depth += 1
+                  elif ch == ")":
+                      depth -= 1
+                  elif depth == 0:
+                      if expr[i:i+4] == " OR ":
+                          or_parts.append(expr[last:i])
+                          i += 4
+                          last = i
+                          continue
+                      elif expr[i] == "/":
+                          or_parts.append(expr[last:i])
+                          i += 1
+                          last = i
+                          continue
+                  i += 1
+              or_parts.append(expr[last:])
+              if len(or_parts) > 1:
+                  return any(eval_spdx(p) for p in or_parts)
+
+              # Split top-level AND conjunctions
+              depth = 0
+              and_parts = []
+              last = 0
+              i = 0
+              while i < len(expr):
+                  ch = expr[i]
+                  if ch == "(":
+                      depth += 1
+                  elif ch == ")":
+                      depth -= 1
+                  elif depth == 0 and expr[i:i+5] == " AND ":
+                      and_parts.append(expr[last:i])
+                      i += 5
+                      last = i
+                      continue
+                  i += 1
+              and_parts.append(expr[last:])
+              if len(and_parts) > 1:
+                  return all(eval_spdx(p) for p in and_parts)
+
+              return expr in ALLOWED
+
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version=1", "--locked"]))
+          resolved_ids = {n["id"] for n in meta["resolve"]["nodes"]}
+          violations = []
+          checked = 0
+          for pkg in meta["packages"]:
+              if pkg["id"] not in resolved_ids:
+                  continue
+              checked += 1
+              lic = pkg.get("license")
+              if not lic or not eval_spdx(lic):
+                  violations.append(f"{pkg['name']} {pkg['version']}: {lic!r}")
+
+          print(f"Audited {checked} resolved packages.")
+          if violations:
+              print("Disallowed or missing licenses detected:", file=sys.stderr)
+              for v in violations:
+                  print(f"  - {v}", file=sys.stderr)
+              sys.exit(1)
+          EOF
+
+      - name: Verify crate packaging (cargo package --locked)
+        run: cargo package --locked --no-verify
+
   build:
     name: Build (${{ matrix.name }})
     needs:
       - fmt
       - clippy
       - test
+      - msrv-and-docs
+      - license-and-package
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -140,20 +278,43 @@ jobs:
           - name: linux-x86_64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            cross_arm64: false
             binary_path: target/x86_64-unknown-linux-gnu/release/termwave
+          - name: linux-aarch64
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            cross_arm64: true
+            binary_path: target/aarch64-unknown-linux-gnu/release/termwave
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
+            cross_arm64: false
             binary_path: target/x86_64-pc-windows-msvc/release/termwave.exe
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Install Linux audio development dependencies
-        if: runner.os == 'Linux'
+      - name: Install Linux x86_64 audio development dependencies
+        if: runner.os == 'Linux' && !matrix.cross_arm64
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev
+
+      - name: Install Linux ARM64 cross-compilation dependencies
+        if: matrix.cross_arm64
+        run: |
+          sudo dpkg --add-architecture arm64
+          CODENAME="$(. /etc/os-release && echo "${VERSION_CODENAME}")"
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+            sudo sed -i '/^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources || true
+          fi
+          cat <<EOF | sudo tee /etc/apt/sources.list.d/arm64-ports.list >/dev/null
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${CODENAME} main universe
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${CODENAME}-updates main universe
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${CODENAME}-security main universe
+          EOF
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross pkg-config libasound2-dev:arm64
 
       - name: Install Rust toolchain (${{ matrix.target }})
         uses: dtolnay/rust-toolchain@stable
@@ -166,6 +327,12 @@ jobs:
           key: build-${{ matrix.target }}
 
       - name: Build release binary for ${{ matrix.target }}
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          PKG_CONFIG_LIBDIR: /usr/lib/aarch64-linux-gnu/pkgconfig
         run: cargo build --locked --release --target ${{ matrix.target }}
 
       - name: Upload built binary artifact

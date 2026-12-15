@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag name (e.g. v1.0.0)"
+        description: "Release tag name (e.g. v2.0.0)"
         required: false
-        default: "v1.0.0"
+        default: "v2.0.0"
 
 permissions:
   contents: write
@@ -18,8 +18,42 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify:
+    name: Pre-Release Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux audio development dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev
+
+      - name: Install Rust toolchain (rustfmt, clippy)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-verify
+
+      - name: Check formatting and Clippy
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run full test suite and verify package
+        run: |
+          cargo test --locked -- --test-threads=1
+          cargo package --locked --no-verify
+
   build-release:
     name: Package (${{ matrix.name }})
+    needs:
+      - verify
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -28,22 +62,46 @@ jobs:
           - name: linux-x86_64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            cross_arm64: false
+            archive_ext: tar.gz
+            binary_name: termwave
+          - name: linux-aarch64
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            cross_arm64: true
             archive_ext: tar.gz
             binary_name: termwave
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
+            cross_arm64: false
             archive_ext: zip
             binary_name: termwave.exe
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Install Linux audio development dependencies
-        if: runner.os == 'Linux'
+      - name: Install Linux x86_64 audio development dependencies
+        if: runner.os == 'Linux' && !matrix.cross_arm64
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends pkg-config libasound2-dev
+
+      - name: Install Linux ARM64 cross-compilation dependencies
+        if: matrix.cross_arm64
+        run: |
+          sudo dpkg --add-architecture arm64
+          CODENAME="$(. /etc/os-release && echo "${VERSION_CODENAME}")"
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+            sudo sed -i '/^Types:/a Architectures: amd64' /etc/apt/sources.list.d/ubuntu.sources || true
+          fi
+          cat <<EOF | sudo tee /etc/apt/sources.list.d/arm64-ports.list >/dev/null
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${CODENAME} main universe
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${CODENAME}-updates main universe
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports ${CODENAME}-security main universe
+          EOF
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross pkg-config libasound2-dev:arm64
 
       - name: Install Rust toolchain (${{ matrix.target }})
         uses: dtolnay/rust-toolchain@stable
@@ -56,6 +114,12 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Build release binary
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+          PKG_CONFIG_ALLOW_CROSS: "1"
+          PKG_CONFIG_LIBDIR: /usr/lib/aarch64-linux-gnu/pkgconfig
         run: cargo build --locked --release --target ${{ matrix.target }}
 
       - name: Package release archive (Linux)
