@@ -71,18 +71,30 @@ pub enum ThemePreset {
     Forest,
     /// High-contrast grayscale palette.
     Monochrome,
+    /// Soft pastel dark palette inspired by Catppuccin Mocha.
+    Catppuccin,
+    /// Arctic bluish palette inspired by Nord.
+    Nord,
+    /// Vibrant indigo/cyan dark palette inspired by Tokyo Night.
+    TokyoNight,
+    /// Warm retro earthy palette inspired by Gruvbox Dark.
+    Gruvbox,
     /// User-customized colors.
     Custom,
 }
 
 impl ThemePreset {
     /// Ordered list of built-in selectable presets.
-    pub const BUILTIN: [Self; 5] = [
+    pub const BUILTIN: [Self; 9] = [
         Self::Midnight,
         Self::Ocean,
         Self::Amber,
         Self::Forest,
         Self::Monochrome,
+        Self::Catppuccin,
+        Self::Nord,
+        Self::TokyoNight,
+        Self::Gruvbox,
     ];
 
     /// Cycles to the next built-in preset.
@@ -92,7 +104,11 @@ impl ThemePreset {
             Self::Ocean => Self::Amber,
             Self::Amber => Self::Forest,
             Self::Forest => Self::Monochrome,
-            Self::Monochrome | Self::Custom => Self::Midnight,
+            Self::Monochrome => Self::Catppuccin,
+            Self::Catppuccin => Self::Nord,
+            Self::Nord => Self::TokyoNight,
+            Self::TokyoNight => Self::Gruvbox,
+            Self::Gruvbox | Self::Custom => Self::Midnight,
         }
     }
 }
@@ -105,6 +121,10 @@ impl fmt::Display for ThemePreset {
             Self::Amber => "Amber",
             Self::Forest => "Forest",
             Self::Monochrome => "Monochrome",
+            Self::Catppuccin => "Catppuccin Mocha",
+            Self::Nord => "Nord",
+            Self::TokyoNight => "Tokyo Night",
+            Self::Gruvbox => "Gruvbox Dark",
             Self::Custom => "Custom",
         };
         f.write_str(label)
@@ -325,6 +345,86 @@ impl ThemeConfig {
                 accent_secondary: "gray".into(),
                 progress_filled: "white".into(),
                 progress_track: "dark_gray".into(),
+            },
+            ThemePreset::Catppuccin => Self {
+                preset,
+                accent: "#cba6f7".into(),
+                text: "#cdd6f4".into(),
+                muted: "#6c7086".into(),
+                highlight_fg: "#1e1e2e".into(),
+                highlight_bg: "#cba6f7".into(),
+                border_focused: "#89b4fa".into(),
+                border_unfocused: "#45475a".into(),
+                playing: "#a6e3a1".into(),
+                paused: "#f9e2af".into(),
+                error: "#f38ba8".into(),
+                surface: "reset".into(),
+                surface_alt: "#24273a".into(),
+                badge_bg: "#313244".into(),
+                badge_fg: "#89dceb".into(),
+                accent_secondary: "#f5c2e7".into(),
+                progress_filled: "#89b4fa".into(),
+                progress_track: "#45475a".into(),
+            },
+            ThemePreset::Nord => Self {
+                preset,
+                accent: "#88c0d0".into(),
+                text: "#eceff4".into(),
+                muted: "#7b88a1".into(),
+                highlight_fg: "#2e3440".into(),
+                highlight_bg: "#88c0d0".into(),
+                border_focused: "#81a1c1".into(),
+                border_unfocused: "#4c566a".into(),
+                playing: "#a3be8c".into(),
+                paused: "#ebcb8b".into(),
+                error: "#bf616a".into(),
+                surface: "reset".into(),
+                surface_alt: "#3b4252".into(),
+                badge_bg: "#434c5e".into(),
+                badge_fg: "#8fbcbb".into(),
+                accent_secondary: "#b48ead".into(),
+                progress_filled: "#88c0d0".into(),
+                progress_track: "#4c566a".into(),
+            },
+            ThemePreset::TokyoNight => Self {
+                preset,
+                accent: "#7aa2f7".into(),
+                text: "#c0caf5".into(),
+                muted: "#565f89".into(),
+                highlight_fg: "#1a1b26".into(),
+                highlight_bg: "#7aa2f7".into(),
+                border_focused: "#7dcfff".into(),
+                border_unfocused: "#3b4261".into(),
+                playing: "#9ece6a".into(),
+                paused: "#e0af68".into(),
+                error: "#f7768e".into(),
+                surface: "reset".into(),
+                surface_alt: "#24283b".into(),
+                badge_bg: "#292e42".into(),
+                badge_fg: "#7dcfff".into(),
+                accent_secondary: "#bb9af7".into(),
+                progress_filled: "#7dcfff".into(),
+                progress_track: "#3b4261".into(),
+            },
+            ThemePreset::Gruvbox => Self {
+                preset,
+                accent: "#fabd2f".into(),
+                text: "#ebdbb2".into(),
+                muted: "#928374".into(),
+                highlight_fg: "#282828".into(),
+                highlight_bg: "#fabd2f".into(),
+                border_focused: "#fe8019".into(),
+                border_unfocused: "#504945".into(),
+                playing: "#b8bb26".into(),
+                paused: "#fe8019".into(),
+                error: "#fb4934".into(),
+                surface: "reset".into(),
+                surface_alt: "#32302f".into(),
+                badge_bg: "#3c3836".into(),
+                badge_fg: "#8ec07c".into(),
+                accent_secondary: "#d3869b".into(),
+                progress_filled: "#fe8019".into(),
+                progress_track: "#504945".into(),
             },
         }
     }

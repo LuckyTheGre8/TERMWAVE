@@ -98,4 +98,32 @@ mod tests {
             assert_ne!(resolved.badge_fg, resolved.badge_bg);
         }
     }
+
+    #[test]
+    fn cycles_through_all_built_in_presets_including_modern_rgb_palettes() {
+        let mut seen = Vec::new();
+        let mut cursor = ThemePreset::Midnight;
+        for _ in 0..ThemePreset::BUILTIN.len() {
+            seen.push(cursor);
+            cursor = cursor.next();
+        }
+        assert_eq!(seen.len(), 9);
+        assert_eq!(cursor, ThemePreset::Midnight);
+        assert!(matches!(
+            TuiTheme::from_config(&ThemeConfig::from_preset(ThemePreset::Catppuccin)).accent,
+            Color::Rgb(_, _, _)
+        ));
+        assert!(matches!(
+            TuiTheme::from_config(&ThemeConfig::from_preset(ThemePreset::Nord)).accent,
+            Color::Rgb(_, _, _)
+        ));
+        assert!(matches!(
+            TuiTheme::from_config(&ThemeConfig::from_preset(ThemePreset::TokyoNight)).accent,
+            Color::Rgb(_, _, _)
+        ));
+        assert!(matches!(
+            TuiTheme::from_config(&ThemeConfig::from_preset(ThemePreset::Gruvbox)).accent,
+            Color::Rgb(_, _, _)
+        ));
+    }
 }
