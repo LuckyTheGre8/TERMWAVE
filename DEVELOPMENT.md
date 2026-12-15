@@ -1,8 +1,8 @@
 # Termwave Development Log & Feature Inventory
 
-**Last Updated:** 2026-12-02  
-**Current Roadmap Position:** Phase 57 / 57 (Stage 7: Reliability, Performance and Release — Complete)  
-**Latest Commit:** Phase 57 (`chore: prepare v1.0.0 release`, tagged `v1.0.0`)
+**Last Updated:** 2026-12-15  
+**Current Roadmap Position:** Phase 101 / 103 (Stage 12: Integration, Documentation, CI/CD & `v2.0.0` Release — In Progress)  
+**Latest Release Baseline:** `v1.0.0` + Stages 8–11 (`v1.1`–`v1.4`) complete; preparing `v2.0.0`
 
 ---
 
@@ -18,13 +18,18 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 - **Milestone 5 — Advanced Hi-Fi Audio Player** (Stage 5, Phases 34–41): Complete
 - **Milestone 6 — Local and Network Music Playback** (Stage 6, Phases 42–48): Complete
 - **Milestone 7 — Termwave v1.0** (Stage 7, Phases 49–57): Complete
+- **Milestone 8 — Architecture Polish, CLI Parity & TUI Ergonomics** (Stage 8, Phases 58–69): Complete
+- **Milestone 9 — Playlists & CUE Sheet Support** (Stage 9, Phases 70–77): Complete
+- **Milestone 10 — Multi-Codec Audio Engine** (Stage 10, Phases 78–86): Complete
+- **Milestone 11 — Hardware Exclusive Audio, Resampling & OS Media Controls** (Stage 11, Phases 87–95): Complete
+- **Milestone 12 — Integration, Docs, CI/CD & `v2.0.0` Release** (Stage 12, Phases 96–103): In Progress (Phases 96–100 complete)
 
 ### Verification Baseline
-- `cargo fmt --check`: Passing
-- `cargo clippy --all-targets -- -D warnings`: 0 warnings
-- `cargo test`: **270 tests passing** (219 unit tests, 16 `flac_decoding` integration tests, 35 `playback_pipeline` integration tests)
-- `cargo doc --no-deps`: Clean
-- `cargo build` & `cargo build --release`: Clean
+- `cargo fmt --all -- --check`: Passing
+- `cargo clippy --locked --all-targets -- -D warnings`: 0 warnings
+- `cargo test --locked -- --test-threads=1`: **359 tests passing** (290 lib unit tests, 4 `cli_pipeline` integration tests, 16 `flac_decoding` integration tests, 49 `playback_pipeline` integration tests)
+- `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps`: Clean
+- `cargo build --locked --release`: Clean
 
 ---
 
@@ -115,38 +120,94 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 | **54** | Configuration persistence | `36be235` `feat: persist user preferences` | Added versioned `AppConfig` (`CURRENT_CONFIG_VERSION = 2`), `LibraryConfig`, atomic TOML `save()`, `migrate_toml_value()` (v0/v1 -> v2 schema/key migration with `.bak` backup), `load_or_default_with_report()` invalid-config recovery, `termwave config path|show|init|reset`, TUI/CLI preference persistence (`TuiState::persist_config`, `play` defaults), and `docs/CONFIGURATION.md`. |
 | **55** | Documentation | `be4b5cc` `docs: complete project documentation` | Completed project documentation: rewrote `README.md` (installation, dependencies, keyboard shortcuts, audio architecture, supported formats, streaming capabilities, troubleshooting), added `CONTRIBUTING.md`, and updated `docs/ARCHITECTURE.md` to reflect the complete Phase 01–54 codebase. |
 | **56** | Continuous integration | `5309c09` `ci: add automated build and test workflows` | Configured GitHub Actions workflow (`.github/workflows/ci.yml`) and PR checklist (`.github/PULL_REQUEST_TEMPLATE.md`) validating PRs and `main` pushes with `cargo fmt --all -- --check`, Linux/Windows `cargo clippy --locked --all-targets -- -D warnings`, Linux/Windows `cargo test --locked`, MSRV `1.87.0` + `cargo doc --locked --no-deps`, `Swatinem/rust-cache@v2` dependency caching, and release builds (`x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`). |
-| **57** | Release preparation | `chore: prepare v1.0.0 release` (`v1.0.0`) | Finalized `1.0.0` version and `MIT OR Apache-2.0` licensing (`Cargo.toml`, `LICENSE-MIT`, `LICENSE-APACHE`), added `#![forbid(unsafe_code)]`, audited all 317 transitive dependency licenses (`docs/LICENSES.md`) and security controls (`SECURITY.md`), created `CHANGELOG.md` release notes and `.github/workflows/release.yml` binary packaging workflow, packaged & verified `dist/termwave-v1.0.0-windows-x86_64.zip` + release binary execution, and tagged `v1.0.0`. |
+| **57** | Release preparation | `6c490fb` `chore: prepare v1.0.0 release` (`v1.0.0`) | Finalized `1.0.0` version and `MIT OR Apache-2.0` licensing (`Cargo.toml`, `LICENSE-MIT`, `LICENSE-APACHE`), added `#![forbid(unsafe_code)]`, audited all 317 transitive dependency licenses (`docs/LICENSES.md`) and security controls (`SECURITY.md`), created `CHANGELOG.md` release notes and `.github/workflows/release.yml` binary packaging workflow, packaged & verified `dist/termwave-v1.0.0-windows-x86_64.zip` + release binary execution, and tagged `v1.0.0`. |
+
+### Stage 8 — Architecture Polish, CLI Parity, and TUI Ergonomics (Milestone 8)
+
+| Phase | Title | Commit | Key Deliverables & Features |
+|---|---|---|---|
+| **58** | Modularize seek coordinator | `0ebffc0` | Extracted `SeekCoordinator` and virtual `PlaybackSpan` bounds into `src/audio/seek.rs`. |
+| **59** | Extract gapless preloader | `f3693fe` | Isolated off-thread `PreloadedTrack` header/decoder probing into `src/audio/preload.rs`. |
+| **60** | Split DSP source and worker | `748a281` | Separated `ChannelAudioSource` (`src/audio/channel_source.rs`) and decoder worker (`src/audio/worker.rs`). |
+| **61** | Modularize HTTP subsystem | `0846361` | Split HTTP config, source, `HttpTransferReader`, and `RecoveryPolicy` cleanly under `src/audio/http/`. |
+| **62** | Package metadata | `aa4f5b2` | Completed repository, docs.rs, keyword, and category metadata in `Cargo.toml`. |
+| **63** | Implement `termwave info` | `2ae6faa` | Added `termwave info [--json] <target>` inspecting local files and remote URLs with credential redaction. |
+| **64** | Implement `termwave scan` | `2457173` | Added `termwave scan [--verify-headers] [--no-prune] [--force] [--db]` directory indexing command. |
+| **65** | TUI background scan trigger | `8376bdb` | Added non-blocking TUI `u` library rescan shortcut with atomic progress updates. |
+| **66** | Interactive ReplayGain controls | `a086271` | Added `y`/`v`/`{`/`}` TUI ReplayGain mode/clip-guard/preamp controls. |
+| **67** | Interactive Equalizer controls | `e11f744` | Added `e`/`x`/`,`/`.`/`<`/`>` TUI 10-band equalizer controls and preset cycling. |
+| **68** | Mouse click-to-seek & scroll | `07608b2` | Added optional `[tui].mouse_enabled` click selection, click-to-seek bar, and wheel scrolling. |
+
+### Stage 9 — Playlists and CUE Sheets (Milestone 9)
+
+| Phase | Title | Commit | Key Deliverables & Features |
+|---|---|---|---|
+| **69–70** | Playlists schema & queue ordering | `b2c28e1`, `bed7411` | Added SQLite Schema v5 `playlists`/`playlist_tracks` tables and `src/library/playlists.rs` queue round-trip APIs. |
+| **71** | Interactive TUI Playlists view | `1cec808` | Connected TUI `NavSection::Playlists` creation, loading, deletion, and queue loading. |
+| **72** | M3U/M3U8 parser & serializer | `2f3681c` | Added UTF-8 `#EXTM3U` / `#EXTINF` parser, serializer, and non-fatal warning diagnostics in `src/library/m3u.rs`. |
+| **73** | `termwave playlist` CLI | `b656d04` | Added `list`, `create`, `rename`, `delete`, `import`, and `export` playlist subcommands. |
+| **74** | CUE sheet metadata parser | `050e043` | Added bounded UTF-8 BOM CUE parser (`mm:ss:ff` 75 fps) in `src/metadata/cue.rs`. |
+| **75** | CUE playback & span seeking | `8ee1010` | Wired `PlaybackSpan` virtual track start/end offsets into `play_spanned_playlist_with_controller` and gapless worker. |
+| **76** | CUE library indexing | `538c98d` | Added SQLite Schema v6 `source_file` + `start_ms` + `end_ms` virtual track columns and CUE scanning/indexing. |
+
+### Stage 10 — Multi-Codec Audio Engine (Milestone 10)
+
+| Phase | Title | Commit | Key Deliverables & Features |
+|---|---|---|---|
+| **77** | Container validation overhaul | `2259bbb` | Generalized `AudioFormat` and magic/header validation in `src/audio/validation.rs`. |
+| **78** | Multi-codec decoder interface | `9053463` | Generalized `AudioDecoder` beyond FLAC with codec classification and channel layout detection. |
+| **79** | Artwork pre-scan bounds | `569ac63` | Enforced container pre-scan size limits across `fLaC`, `ID3v2` `APIC`, ISO BMFF `covr`, and `OggS`. |
+| **80–85** | WAV, AIFF, MP3, OGG, ALAC, AAC | `9a986cc`, `2ddd9c2`, `944966b`, `81604d6`, `52b4c72`, `0ab37cb` | Enabled and verified lossless WAV/AIFF/ALAC (exact bit depths) and lossy MP3/OGG/AAC-LC playback & seeking. |
+| **86** | HTTP streaming & suite verification | `8bef7af`, `92ef2bf` | Enabled multi-codec MIME probing over HTTP/Range streams and full multi-codec scan/queue/playback integration tests. |
+
+### Stage 11 — Hardware Exclusive Output, Resampling & Media Controls (Milestone 11)
+
+| Phase | Title | Commit | Key Deliverables & Features |
+|---|---|---|---|
+| **87** | Output backend trait boundary | `9715a69` | Abstracted `AudioOutputBackend` behind `src/audio/output/mod.rs` and `cpal_backend.rs`. |
+| **88** | Windows WASAPI exclusive backend | `3451b52` | Added safe event-driven `AUDCLNT_SHAREMODE_EXCLUSIVE` backend (`wasapi = "0.28"`) with shared fallback. |
+| **89** | Linux ALSA/PipeWire exclusive | `fb62da6` | Added ALSA `hw:X,Y` probing (`/proc/asound`) and PipeWire `pw-metadata` rate matching in `alsa_exclusive.rs`. |
+| **90** | Verified bit-perfect telemetry | `a6facb5` | Added `OutputDeviceInfo::bit_perfect_verified` tracking unmixed, unresampled, neutral-DSP hardware output. |
+| **91** | Opt-in Rubato resampler | `0e6c00b` | Integrated `rubato = "5.1"` polyphase `AudioResampler` (`Off`/`Fast`/`Medium`/`High`/`Audiophile`). |
+| **92** | Device hotplug & auto-reconnect | `ee90c1d` | Added `DeviceLost` pause-in-place state preservation and bounded reconnect fallback recovery. |
+| **93–94** | Linux MPRIS2 & Windows SMTC | `d623ca3`, `8063b4e` | Added session D-Bus MPRIS2 (`zbus`) and Windows SMTC (`windows`) media controls isolated from audio threads. |
+
+### Stage 12 — Integration, Docs, CI/CD & Release (Milestone 12, In Progress)
+
+| Phase | Title | Commit | Key Deliverables & Features |
+|---|---|---|---|
+| **96** | Config schema v3 upgrade | `38b0970` | Bumped `CURRENT_CONFIG_VERSION = 3`, added `library.playlist_dir`, and deterministic v1/v2 -> v3 migrations. |
+| **97** | Hot-path optimizations | `154693a` | Optimized FFT `norm_sqr()`, added SQLite Migration v7 covering indexes & cached prepared statements (`docs/PERFORMANCE.md`). |
+| **98** | Exclusive, hotplug & terminal fixes | `49e9825` | Added WASAPI 5.1/7.1 channel masks, sleep/wake `DeviceLost` HRESULTs, ConPTY mouse cleanup, Ghostty/`tmux` artwork guards. |
+| **99** | Parser & decoder security hardening | `5d3bac7` | Fixed consecutive `..` lexical path normalization bug, hardened M3U/CUE traversal/NUL guards, expanded malformed codec/artwork/redaction tests. |
+| **100** | v1.1–v1.4 integration tests | `b8ebc9d` | Added `tests/cli_pipeline.rs` (`info`/`scan`/`playlist`/`config`/`diagnostics`) and expanded `tests/playback_pipeline.rs` (`NoOutputDevice`-safe). |
 
 ---
 
 ## 3. Feature Inventory by Subsystem
 
 ### Audio Engine (`src/audio/`)
-- **Audio Source Abstraction (`source.rs`)**: `AudioSource` trait decoupling decoding and playback from direct filesystem assumptions; `SourceCapabilities` (seekable, content length, MIME type, stream title), `SeekBehavior`, `SourceLifecycleState`, `SourceDescriptor`, `LocalFileSource`, `MemoryAudioSource`, `NonSeekableSource`, and `BoxedAudioSourceMediaBridge` Symphonia bridge.
-- **Streaming Buffer (`buffer.rs`)**: Thread-safe bounded ring buffer (`StreamBuffer` / `BufferedStreamSource`) with configurable capacity, prebuffering, partial-read handling, backpressure, and underrun telemetry.
-- **HTTP/HTTPS Streaming (`http.rs`)**: `HttpStreamSource` powered by `reqwest` (`rustls` TLS) feeding `BufferedStreamSource` on a background thread with connection timeouts, HTTP status validation, and truncated-transfer detection.
-- **FLAC Decoding (`decoder.rs`)**: Lossless 16-bit and 24-bit PCM decoding across 44.1 kHz, 48 kHz, 96 kHz, and 192 kHz (mono/stereo) via Symphonia; explicit `SeekCapabilities`.
-- **File Validation (`validation.rs`)**: Pre-decode validation for missing files, directories, 0-byte files, permissions/locks, extensions, and `"fLaC"` magic bytes.
-- **Output Backend (`output.rs`)**: `rodio` + `cpal` output stream initialization, device info reporting, and async device-disconnection detection.
-- **Playback Pipeline (`playback.rs`)**: Non-blocking real-time audio callback fed by bounded channels; pause/resume/stop/seek/volume/mute; centralized `PlaybackController` snapshots & subscribers; background `PreloadedTrack` and stream reuse.
-- **Queue & Volume (`queue.rs`, `volume.rs`)**: Multi-track queue navigation with history stack, lookahead, unity-capped volume, and anti-clipping sample clamping.
+- **Audio Source Abstraction (`source.rs`)**: `AudioSource` trait decoupling decoding and playback from filesystem paths (`LocalFileSource`, `HttpStreamSource`, `NetworkFileSource`, `MemoryAudioSource`, `NonSeekableSource`).
+- **Streaming Buffer (`buffer.rs`) & HTTP (`http/`)**: Bounded ring buffer (`StreamBuffer` / `BufferedStreamSource`) with `reqwest` (`rustls`), HTTP `Range` seeking (`probe_range_support`), and exponential backoff `RecoveryPolicy`.
+- **Multi-Codec Decoding (`decoder.rs`) & Validation (`validation.rs`)**: Lossless FLAC/WAV/AIFF/ALAC and lossy MP3/OGG Vorbis/AAC-LC via Symphonia; explicit `SeekCapabilities`.
+- **Output Backends (`output/`)**: `AudioOutputBackend` trait covering `cpal_backend.rs` shared mixing, `wasapi_exclusive.rs` (`StreamMode::EventsExclusive`), and `alsa_exclusive.rs` (ALSA `hw:X,Y` / PipeWire rate lock / JACK) with `bit_perfect_verified` reporting.
+- **DSP Pipeline (`channel_source.rs`, `replay_gain.rs`, `equalizer.rs`, `resampler.rs`, `visualizer.rs`, `volume.rs`)**: ReplayGain, 10-band RBJ equalizer, opt-in pre-allocated `rubato` `AudioResampler`, anti-clipping clamping, and lock-free `AudioSampleTap` + FFT `SpectrumAnalyzer`.
+- **Playback Control (`playback.rs`, `worker.rs`, `preload.rs`, `seek.rs`, `queue.rs`)**: `PlaybackController` state machine, gapless transitions, `PlaybackSpan` CUE seeking, and hotplug `auto_reconnect` recovery.
 
-### Metadata & Artwork (`src/metadata/`)
-- **Tag Extraction (`mod.rs`)**: Lofty-based Vorbis comment and stream property extraction with graceful fallback (`extract_metadata_or_default`).
-- **Embedded Artwork (`artwork.rs`)**: Front/back cover selection, magic-byte & MIME detection, header pixel dimension parsing, FLAC `PICTURE` block size pre-scan guard, and terminal aspect-ratio layout + textual placeholder rendering.
+### Metadata, Artwork & CUE (`src/metadata/`)
+- **Tag Extraction (`mod.rs`)**: Lofty multi-codec metadata and ReplayGain tag parsing with missing-tag fallbacks.
+- **Embedded Artwork (`artwork.rs`)**: Container pre-scan size guards (`fLaC`, `ID3v2`, `covr`, `OggS`), dimension parsing, and terminal layout preparation.
+- **CUE Sheets (`cue.rs`)**: Bounded BOM/CUE parser (`75` fps `mm:ss:ff`), monotonic `INDEX` validation, and traversal/NUL guards.
 
-### Persistent Music Library (`src/library/`)
-- **Directory Scanner (`scanner.rs`)**: `walkdir` recursive traversal, `.flac` recognition, hidden/empty file filtering, non-fatal error warnings, and cancellable background scanning.
-- **SQLite Database (`db.rs`)**: Bundled SQLite with WAL, foreign keys, and 4 versioned transactional migrations (`artists`, `albums`, `tracks`, `tracks_fts`, `favorites`, `playback_history`).
-- **Indexer (`indexer.rs`)**: Deduplication, incremental rescanning, metadata updates, move/rename reconciliation preserving track IDs, deletion pruning, and orphan cleanup.
-- **Search (`search.rs`)**: Indexed `COLLATE NOCASE` + FTS5 partial matching across tracks, artists, and albums with relevance sorting and pagination.
-- **Favorites & History (`favorites.rs`, `history.rs`)**: Persistent favorites with missing-file handling; recently played & unique-track queries with write-throttled `HistoryRecorder` batching.
+### Persistent Music Library & Playlists (`src/library/`)
+- **SQLite Database (`db.rs`) & Indexer (`indexer.rs`)**: Bundled SQLite Schema v7 with WAL, FTS5 `tracks_fts`, covering indexes, CUE virtual spans, move/rename reconciliation, and orphan cleanup.
+- **Playlists (`playlists.rs`, `m3u.rs`)**: Saved playlists repository + `.m3u`/`.m3u8` parser/serializer with relative path traversal warnings.
+- **Scanner, Search, Favorites & History (`scanner.rs`, `search.rs`, `favorites.rs`, `history.rs`, `network.rs`)**: Walkdir multi-codec/CUE scanning, FTS5 partial search, persistent favorites, write-throttled history batching, and WebDAV/SMB network roots.
 
-### Terminal User Interface (`src/tui/`) & CLI (`src/cli.rs`)
-- **CLI (`cli.rs`)**: `termwave play [--volume N] [--mute] <FILE>...` with interactive stdin playback controls; `termwave tui` launcher; `--help` / `--version`.
-- **Terminal Lifecycle (`terminal.rs`)**: Raw mode, alternate screen, cursor hiding, and idempotent `Drop` + panic-hook restoration.
-- **Responsive Dashboard (`layout.rs`)**: Header, 10-section navigation sidebar, scrollable main library panel, 3-row playback bar with `LineGauge`, and centered `?` Help overlay.
-- **Keyboard & Progress (`keymap.rs`, `now_playing.rs`, `browser.rs`)**: Conflict-free global/contextual shortcuts, `0`–`9` / `[` / `]` seeking, `NowPlayingInfo` with source-vs-output audio stats, and sub-second redraw throttling.
+### Terminal UI (`src/tui/`), CLI (`src/cli.rs`) & OS Media Controls (`src/media_controls/`)
+- **CLI (`cli.rs`)**: `play`, `info`, `scan`, `playlist`, `tui`, `devices`, `diagnostics`, `config`.
+- **TUI (`tui/`)**: Ratatui + Crossterm dashboard, mouse click-to-seek/scroll (`[tui].mouse_enabled`), ReplayGain/EQ/rescan controls, Ghostty/Kitty/iTerm2 artwork (`tmux`/`screen` guarded), and panic/ConPTY-safe terminal restoration.
+- **OS Media Controls (`media_controls/`)**: Isolated D-Bus MPRIS2 (`zbus`) and Windows SMTC (`windows`) bridges.
 
 ---
 
@@ -156,32 +217,38 @@ Termwave is a lightweight, cross-platform (Windows & Linux), offline-first, loss
 |---|---|---|
 | `anyhow` | `1.0` | Application/CLI error propagation |
 | `clap` | `4.6` (`derive`) | CLI argument parsing |
-| `crossterm` | `0.28` | Cross-platform terminal input & raw mode |
+| `crossterm` | `0.28` | Cross-platform terminal input, mouse & raw mode |
 | `ctrlc` | `3.5` | Process Ctrl+C signal handling |
 | `lofty` | `0.24.0` | Audio tag and embedded artwork parsing |
 | `ratatui` | `0.29` | Terminal UI layout and widgets |
-| `reqwest` | `0.13` (`blocking`, `rustls`) | HTTP and HTTPS audio stream retrieval |
+| `reqwest` | `0.13` (`blocking`) | HTTP and HTTPS audio stream retrieval |
 | `rodio` | `0.23` (`playback`, `symphonia-flac`) | Audio playback output abstraction |
+| `rubato` | `5.1` | Opt-in polyphase software resampler |
 | `rusqlite` | `0.34` (`bundled`) | Embedded SQLite database |
-| `symphonia` | `0.5` (`flac`) | Source-agnostic FLAC decoding |
+| `serde` | `1.0` (`derive`) | Structured serialization |
+| `symphonia` | `0.5` | Multi-codec decoding (`flac`, `wav`, `pcm`, `aiff`, `mp3`, `ogg`, `vorbis`, `isomp4`, `alac`, `aac`) |
 | `thiserror` | `2.0` | Structured subsystem error enums |
+| `toml` | `0.8` | Versioned `config.toml` parsing & serialization |
+| `tracing` / `tracing-subscriber` | `0.1` / `0.3` | Structured logging & diagnostic capture |
 | `walkdir` | `2.5` | Cross-platform recursive directory traversal |
+| `wasapi` / `windows` (Win) | `0.28` / `0.62` | WASAPI exclusive output & SMTC media controls |
+| `zbus` (Linux) | `5.19` | D-Bus MPRIS2 media controls |
 
 ---
 
-## 5. Remaining Roadmap
+## 5. Remaining Roadmap Status
 
-- **Stages 1–5 (Phases 01–41)**: Complete (Milestones 1–5: Working local FLAC player, functional audio engine, persistent music library, terminal UI, advanced Hi-Fi audio features).
-- **Stage 6 (Phases 42–57 — Streaming Infrastructure)**: Generalized audio sources (`42` - Complete), streaming buffer architecture (`43`), HTTP audio sources (`44`), remote FLAC decoding (`45`), progressive playback (`46`), network resilience (`47`), HTTP Range seeking (`48`), network music libraries (`49`), and streaming audio refinements (`50–57`).
+- **Stages 1–11 (Phases 01–95)**: Complete (`Milestones 1–11`).
+- **Stage 12 (Phases 96–103 — Integration, Docs, CI/CD & `v2.0.0`)**: Phases 96–100 complete; Phases 101–103 in progress.
 
 ---
 
 ## 6. Build & Verification Commands
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo doc --no-deps
-cargo build --release
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked -- --test-threads=1
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
+cargo build --locked --release
 ```
