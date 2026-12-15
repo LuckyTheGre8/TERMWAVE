@@ -13,6 +13,7 @@ pub mod search;
 pub mod terminal;
 pub mod theme;
 pub mod views;
+pub mod widgets;
 
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
